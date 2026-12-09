@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -132,18 +133,31 @@ def test_infer_mocked_kronos_passes_series_timestamps(monkeypatch):
     assert isinstance(fake.last_x_timestamp, pd.Series)
 
 
-def test_kronos_pool_workers_are_daemon(monkeypatch):
-    """Daemon workers: timed-out forwards must not block interpreter exit."""
+def test_kronos_jobs_run_on_daemon_threads(monkeypatch):
+    """Jobs use threading.Thread(daemon=True) — no ThreadPoolExecutor subclass."""
     monkeypatch.setenv("KRONOS_ENABLED", "true")
     monkeypatch.setenv("KRONOS_SAMPLE_COUNT", "1")
-    fake = _FakePredictor(drift=0.3)
-    monkeypatch.setattr(kronos_infer, "get_or_load_predictor", lambda **kw: fake)
+    seen: list[bool] = []
+
+    def _capture(*_a, **_k):
+        seen.append(threading.current_thread().daemon)
+        return kronos_infer.KronosInferResult(
+            status="KRONOS",
+            source="kronos",
+            p10=1,
+            p50=2,
+            p90=3,
+            prob_up=0.55,
+            prob_down=0.25,
+            prob_neutral=0.2,
+            usable_as_live_gate=True,
+            model_id="fake",
+        )
+
+    monkeypatch.setattr(kronos_infer, "_infer_sync", _capture)
     out = kronos_infer.infer_direction_probs(_ohlcv())
     assert out["status"] == "KRONOS"
-    pool = kronos_infer._pool
-    assert pool is not None
-    assert len(pool._threads) >= 1
-    assert all(t.daemon for t in pool._threads)
+    assert seen == [True]
 
 
 def test_infer_timeout_returns_promptly_not_after_worker(monkeypatch):

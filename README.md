@@ -75,7 +75,7 @@ export KRONOS_MAX_CONCURRENT=1    # 同時推理上限；繁忙則啟發式
 
 首次運行會從 Hugging Face 拉權重。`/health` 可看 `kronos_enabled` / `kronos_available`。
 
-推理超時後 HTTP 已返回啟發式結果，後台 daemon worker 可能仍短暫跑完當前 forward；**進程退出 / 重啟不會等待它**（`atexit` + FastAPI lifespan 均 `shutdown(wait=False)`）。硬殺掉進程時未完成的 overrun 任務會被放棄。
+推理超時後 HTTP 已返回啟發式結果，後台 `threading.Thread(daemon=True)` 可能仍短暫跑完當前 forward；**進程退出 / 重啟不會等待它**（`atexit` + FastAPI lifespan `shutdown_kronos_runtime(wait=False)`）。硬殺掉進程時未完成的 overrun 任務會被放棄。不依賴 ThreadPoolExecutor 私有 API。
 
 ## 安全 / 行為相關環境變數
 

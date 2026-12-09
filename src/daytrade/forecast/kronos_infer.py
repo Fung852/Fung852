@@ -7,15 +7,13 @@ fall back to heuristic and keep the badge honest (HEURISTIC / NO_FORECAST).
 
 from __future__ import annotations
 
+import atexit
 import logging
 import math
 import os
 import sys
 import threading
-import atexit
-import weakref
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeout
-from concurrent.futures.thread import _threads_queues, _worker
+from concurrent.futures import Future, TimeoutError as FuturesTimeout
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -75,42 +73,6 @@ _load_error: str | None = None
 
 _runtime_lock = threading.Lock()
 _job_slots: threading.Semaphore | None = None
-_pool: ThreadPoolExecutor | None = None
-
-
-class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
-    """ThreadPoolExecutor with daemon workers.
-
-    Stdlib pool threads are non-daemon and are joined at interpreter shutdown,
-    so a Kronos forward that overran `KRONOS_TIMEOUT_SEC` would block process
-    exit / restarts. Daemon workers let the process leave; overrun jobs are
-    abandoned on kill / hard exit (see README).
-    """
-
-    def _adjust_thread_count(self) -> None:  # noqa: PLR0915 — mirror stdlib
-        if self._idle_semaphore.acquire(timeout=0):
-            return
-
-        def weakref_cb(_, q=self._work_queue):
-            q.put(None)
-
-        num_threads = len(self._threads)
-        if num_threads < self._max_workers:
-            thread_name = "%s_%d" % (self._thread_name_prefix or self, num_threads)
-            t = threading.Thread(
-                name=thread_name,
-                target=_worker,
-                args=(
-                    weakref.ref(self, weakref_cb),
-                    self._work_queue,
-                    self._initializer,
-                    self._initargs,
-                ),
-                daemon=True,
-            )
-            t.start()
-            self._threads.add(t)
-            _threads_queues[t] = self._work_queue
 
 
 def kronos_enabled() -> bool:
@@ -160,7 +122,7 @@ def kronos_sample_count() -> int:
 def kronos_max_concurrent() -> int:
     """In-flight Kronos job cap (1–2, default 1).
 
-    Timed-out jobs keep their slot until the pool worker finishes, so later
+    Timed-out jobs keep their slot until the daemon worker finishes, so later
     requests get `model_busy` immediately instead of queuing abandoned full
     inferences behind `_infer_lock`.
     """
@@ -230,25 +192,21 @@ def _import_kronos_classes():
 
 
 def shutdown_kronos_runtime(*, wait: bool = False) -> None:
-    """Drop the Kronos pool without hanging on timed-out forwards.
+    """Reset job slots without joining timed-out daemon workers.
 
-    Always prefer ``wait=False`` at app/interpreter exit so overrun jobs cannot
-    block restarts. Those jobs are abandoned when the process is killed.
+    Prefer ``wait=False`` at app/interpreter exit so overrun jobs cannot block
+    restarts. Daemon threads are abandoned on process kill / hard exit.
+    ``wait`` is accepted for API symmetry but does not join workers (cannot
+    cancel in-flight torch work safely).
     """
-    global _pool, _job_slots
+    global _job_slots
+    _ = wait
     with _runtime_lock:
-        if _pool is not None:
-            try:
-                _pool.shutdown(wait=wait, cancel_futures=False)
-            except TypeError:
-                # Python <3.9 has no cancel_futures
-                _pool.shutdown(wait=wait)
-            _pool = None
         _job_slots = None
 
 
 def reset_kronos_predictor() -> None:
-    """Test helper: drop cached predictor / load error / job pool."""
+    """Test helper: drop cached predictor / load error / job slots."""
     global _predictor, _predictor_model_id, _load_error
     with _predictor_lock:
         _predictor = None
@@ -257,18 +215,13 @@ def reset_kronos_predictor() -> None:
     shutdown_kronos_runtime(wait=False)
 
 
-def _ensure_runtime() -> tuple[threading.Semaphore, ThreadPoolExecutor]:
-    """Lazy singleton daemon pool + job slots (bounded concurrency)."""
-    global _pool, _job_slots
+def _ensure_job_slots() -> threading.Semaphore:
+    """Lazy semaphore for bounded in-flight Kronos jobs."""
+    global _job_slots
     with _runtime_lock:
-        n = kronos_max_concurrent()
-        if _pool is None or _job_slots is None:
-            _job_slots = threading.Semaphore(n)
-            _pool = _DaemonThreadPoolExecutor(
-                max_workers=n, thread_name_prefix="kronos"
-            )
-        assert _job_slots is not None and _pool is not None
-        return _job_slots, _pool
+        if _job_slots is None:
+            _job_slots = threading.Semaphore(kronos_max_concurrent())
+        return _job_slots
 
 
 atexit.register(lambda: shutdown_kronos_runtime(wait=False))
@@ -517,19 +470,21 @@ def infer_direction_probs(ohlcv: Any, horizon_bars: int = 12) -> dict:
     with zeroed probs and *public* error codes only (never fabricated edge,
     never raw exception text).
 
-    Concurrency: non-blocking job slot (Semaphore). If busy → `model_busy` and
-    no new thread. Timed-out jobs keep the slot until the pool worker finishes
-    (done-callback release) so waiters cannot pile unboundedly.
+    Concurrency: non-blocking job slot (Semaphore). If busy → `model_busy`
+    (no new thread). Work runs on ``threading.Thread(daemon=True)`` +
+    ``Future`` — no ThreadPoolExecutor private APIs. Timed-out jobs keep the
+    slot until the daemon finishes so abandoned predicts cannot queue.
     """
     if not kronos_enabled():
         return _public_error("disabled").as_dict()
 
     timeout = kronos_timeout_sec()
-    slots, pool = _ensure_runtime()
+    slots = _ensure_job_slots()
     if not slots.acquire(blocking=False):
         logger.warning("[NO_FORECAST] Kronos busy — refusing new job")
         return _public_error("model_busy").as_dict()
 
+    fut: Future = Future()
     release_lock = threading.Lock()
     released = False
 
@@ -541,31 +496,32 @@ def infer_direction_probs(ohlcv: Any, horizon_bars: int = 12) -> dict:
             released = True
             slots.release()
 
-    fut: Future = pool.submit(_infer_sync, ohlcv, horizon_bars)
-
-    def _on_done(done: Future) -> None:
+    def _runner() -> None:
         try:
-            done.exception()
-        except Exception:
-            pass
-        _release_slot()
+            fut.set_result(_infer_sync(ohlcv, horizon_bars))
+        except BaseException as exc:  # noqa: BLE001 — surface via Future
+            if not fut.done():
+                fut.set_exception(exc)
+        finally:
+            # Always free the slot when the daemon finishes (incl. after timeout).
+            _release_slot()
+
+    thr = threading.Thread(target=_runner, name="kronos-infer", daemon=True)
+    thr.start()
 
     try:
         result = fut.result(timeout=timeout)
     except FuturesTimeout:
-        # Keep slot until worker completes; do not spawn another waiter thread.
-        fut.add_done_callback(_on_done)
         logger.warning(
-            "[NO_FORECAST] Kronos inference timed out after %.1fs (slot held until done)",
+            "[NO_FORECAST] Kronos inference timed out after %.1fs "
+            "(daemon continues; slot held until done)",
             timeout,
         )
         return _public_error("forecast_timeout").as_dict()
     except Exception as exc:
-        _release_slot()
         logger.warning("[NO_FORECAST] Kronos inference error: %s", exc, exc_info=True)
         return _public_error("inference_error").as_dict()
 
-    _release_slot()
     if not isinstance(result, KronosInferResult):
         return _public_error("empty_result").as_dict()
     return result.as_dict()
