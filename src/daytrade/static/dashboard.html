@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kronos + TwIL-8B // Standalone Quant Terminal</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #121722;
+      --panel-2: #181f2e;
+      --border: #252f42;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --blue: #3b82f6;
+      --green: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: var(--sans); padding: 20px; line-height: 1.5; }
+    .wrap { max-width: 1220px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 14px 18px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: 0.4px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+    .clock-row { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 13px; color: var(--muted); }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; font-family: var(--mono); }
+    .b-green { background: rgba(16,185,129,.15); color: var(--green); border: 1px solid rgba(16,185,129,.35); }
+    .b-amber { background: rgba(245,158,11,.15); color: var(--amber); border: 1px solid rgba(245,158,11,.35); }
+    .b-red   { background: rgba(239,68,68,.15); color: var(--red); border: 1px solid rgba(239,68,68,.35); }
+    .b-blue  { background: rgba(59,130,246,.15); color: #60a5fa; border: 1px solid rgba(59,130,246,.35); }
+
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+    .kpi-val { font-size: 22px; font-weight: 700; font-family: var(--mono); margin-top: 6px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+
+    .grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+    .card-hd { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .card-title { font-size: 14px; font-weight: 600; color: var(--text); }
+
+    .hk-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 750px) { .hk-grid { grid-template-columns: 1fr; } }
+    .hk-box { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+    .hk-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .meter-track { width: 100%; height: 8px; background: #0e131c; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .meter-fill { height: 100%; border-radius: 999px; transition: width 0.3s ease; }
+    .levels-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; background: #0e131c; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-family: var(--mono); font-size: 12px; }
+    .lvl-k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .lvl-v { font-weight: 700; margin-top: 2px; }
+    .reasons-list { list-style: none; display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); font-family: var(--mono); }
+
+    .scan-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; background: var(--panel-2); padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); justify-content: space-between; }
+    button { background: var(--blue); color: #fff; border: none; padding: 7px 14px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    button:hover { filter: brightness(1.1); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--mono); }
+    th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+    td { padding: 9px 6px; border-bottom: 1px solid rgba(37,47,66,.55); vertical-align: middle; }
+    .empty { color: var(--muted); font-size: 13px; padding: 24px 0; text-align: center; }
+
+    .news-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }
+    .news-item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+    .news-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); margin-bottom: 4px; }
+    .news-title { font-size: 13px; color: var(--text); }
+    .verdict-box { background: var(--panel-2); border-left: 3px solid var(--blue); border-radius: 6px; padding: 10px 12px; font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <span class="dot" id="status-dot"></span>
+        <span>KRONOS + TwIL-8B // STANDALONE QUANT TERMINAL</span>
+      </div>
+      <div class="clock-row">
+        <span id="et-clock">ET --:--:--</span>
+        <span id="win-badge" class="badge b-amber">CHECKING...</span>
+        <span class="badge b-green">No TradingView Needed</span>
+      </div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi">
+        <div class="kpi-label">TwIL-8B 風控等級</div>
+        <div class="kpi-val" id="kpi-risk">--</div>
+        <div class="kpi-sub" id="kpi-regime">Regime: --</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">動態倉位乘數</div>
+        <div class="kpi-val" id="kpi-size">--</div>
+        <div class="kpi-sub" id="kpi-blackout">Blackout: false</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Alpaca 零延時新聞快取</div>
+        <div class="kpi-val" id="kpi-news">0</div>
+        <div class="kpi-sub">WebSocket Live Buffer</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">強制平倉防線</div>
+        <div class="kpi-val">15:45 ET / 15:50 HKT</div>
+        <div class="kpi-sub">Settlement &amp; Decay Guard</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div>
+          <span class="card-title">HKEX 恒科槓反方向預測 (07226.HK vs 07552.HK)</span>
+          <div class="kpi-sub" id="hk-session-note">檢查港股時段與未來 15–45 分鐘動能中...</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="badge b-blue" id="hk-pref">載入方向預測中...</span>
+          <button onclick="refreshHK()">Check 7226 / 7552</button>
+        </div>
+      </div>
+      <div class="hk-grid" id="hk-grid">
+        <div class="hk-box"><span class="kpi-sub">載入中...</span></div>
+      </div>
+    </div>
+
+
+    <div class="card">
+      <div class="card-hd">
+        <span class="card-title">實盤歷史回測 (Real 5m History Backtest · 含滑價成本)</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <select id="bt-sym">
+            <option value="7552.HK">7552.HK</option>
+            <option value="7226.HK">7226.HK</option>
+            <option value="QQQ">QQQ</option>
+            <option value="SPY">SPY</option>
+          </select>
+          <button onclick="runBacktest()">Run Backtest</button>
+        </div>
+      </div>
+      <div id="bt-out" class="kpi-sub">選擇標的並點擊「Run Backtest」即時回測過去 30–60 日真實 5m K 線表現。</div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">美股 0DTE 內建自動掃描器 (QQQ / SPY · Alpaca 5m)</span>
+          <span class="badge b-blue" id="sig-count">0 signals</span>
+        </div>
+
+        <div class="scan-row">
+          <div class="kpi-sub" id="us-scan-info">每 5 分鐘自動掃描 (09:50–11:30 ET)</div>
+          <button onclick="scanUSNow()">立即掃描 QQQ / SPY</button>
+        </div>
+
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>時間 (ET)</th>
+                <th>標的</th>
+                <th>方向</th>
+                <th>現價</th>
+                <th>狀態</th>
+                <th>細節 / 止盈止損</th>
+              </tr>
+            </thead>
+            <tbody id="sig-tbody">
+              <tr><td colspan="6" class="empty">系統已自動監控 QQQ / SPY，暫未觸發入場條件。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">TwIL-8B 判決 &amp; 即時新聞流</span>
+          <span class="badge b-green">0.05ms Cache</span>
+        </div>
+        <div class="verdict-box" id="verdict-reason">載入 TwIL-8B 最新風控判決中...</div>
+        <div class="news-list" id="news-list">
+          <div class="empty">等待 Alpaca WebSocket 推送相關新聞...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    async function refreshHK() {
+      const grid = document.getElementById('hk-grid');
+      const pref = document.getElementById('hk-pref');
+      const note = document.getElementById('hk-session-note');
+      try {
+        const res = await fetch('/api/hk-etf');
+        const d = await res.json();
+        if (!res.ok) {
+          grid.innerHTML = `<div class="hk-box"><span style="color:var(--red);font-family:var(--mono);font-size:12px;">${d.error || 'Error loading HK quotes'}</span></div>`;
+          return;
+        }
+        note.textContent = `${d.hk_time} · ${d.session_note}`;
+        pref.textContent = d.preferred_action;
+        pref.className = 'badge ' + (d.pref_side === 'BULL_7226' ? 'b-green' : (d.pref_side === 'BULL_7552' ? 'b-red' : 'b-amber'));
+        grid.innerHTML = d.items.map(it => {
+          if (it.error) return `<div class="hk-box"><span>${it.symbol}: ${it.error}</span></div>`;
+          const up = it.chg_pct >= 0;
+          const bull = it.bull_pct;
+          const sigCls = bull >= 60 ? 'b-green' : (bull <= 40 ? 'b-red' : 'b-amber');
+          const barCol = bull >= 60 ? 'var(--green)' : (bull <= 40 ? 'var(--red)' : 'var(--amber)');
+          const reasonsHtml = (it.reasons || []).map(r => `<li>${r}</li>`).join('');
+          const entryLabel = it.wait_pullback ? '建議回踩進場' : '建議參考價';
+          return `<div class="hk-box">
+            <div class="hk-top">
+              <div>
+                <div style="font-weight:700;font-size:15px;">${it.symbol} <span style="color:${up ? 'var(--green)' : 'var(--red)'};font-family:var(--mono);">${up ? '+' : ''}${it.chg_pct}%</span></div>
+                <div style="font-size:22px;font-weight:700;font-family:var(--mono);margin:2px 0;">HK$${it.price.toFixed(3)}</div>
+                <div class="kpi-sub">數據時間: ${it.last_bar_time} · ${it.horizon}</div>
+              </div>
+              <span class="badge ${sigCls}">${it.dir_label} (${bull}%)</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill" style="width:${bull}%;background:${barCol};"></div></div>
+            <div class="levels-row">
+              <div><div class="lvl-k">${entryLabel}</div><div class="lvl-v" style="color:var(--blue);">HK$${it.entry_price.toFixed(3)}</div></div>
+              <div><div class="lvl-k">止盈 (1.5x ATR)</div><div class="lvl-v" style="color:var(--green);">HK$${it.tp_price.toFixed(3)}</div></div>
+              <div><div class="lvl-k">止損 (1.2x ATR)</div><div class="lvl-v" style="color:var(--red);">HK$${it.sl_price.toFixed(3)}</div></div>
+            </div>
+            <ul class="reasons-list">${reasonsHtml}</ul>
+          </div>`;
+        }).join('');
+      } catch (e) { console.error(e); }
+    }
+
+
+    async function runBacktest() {
+      const sym = document.getElementById('bt-sym').value;
+      const out = document.getElementById('bt-out');
+      out.textContent = `正在回測 ${sym} 歷史 5m 數據中...`;
+      try {
+        const res = await fetch(`/api/backtest?symbol=${encodeURIComponent(sym)}`);
+        const d = await res.json();
+        if (d.error) { out.textContent = `回測失敗: ${d.error}`; return; }
+        const col = d.total_return_pct >= 0 ? 'var(--green)' : 'var(--red)';
+        out.innerHTML = `<span style="color:var(--text);font-weight:700;">${d.symbol}</span> (${d.bars_tested} 根 5m K 線) ｜ 交易次數: <b>${d.trades}</b> ｜ 勝率: <b>${d.win_rate_pct}%</b> ｜ 獲利因子 PF: <b>${d.profit_factor}</b> ｜ 累積報酬: <b style="color:${col};">${d.total_return_pct}%</b> ｜ 最大回撤: <b style="color:var(--red);">${d.max_drawdown_pct}%</b>`;
+      } catch (e) { out.textContent = '回測請求異常: ' + e; }
+    }
+
+    async function scanUSNow() {
+      const info = document.getElementById('us-scan-info');
+      info.textContent = '正在透過 Alpaca 拉取 QQQ / SPY 5m K 線...';
+      try {
+        const res = await fetch('/api/scan-us-now', { method: 'POST' });
+        const d = await res.json();
+        info.textContent = (d.results || []).map(r => r.error ? `${r.symbol}: ${r.error}` : `${r.symbol} $${r.price} [${r.signal}]`).join(' · ');
+        await refreshState();
+      } catch (e) {
+        info.textContent = '掃描失敗: ' + e;
+      }
+    }
+
+    async function refreshState() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) return;
+        const d = await res.json();
+        document.getElementById('et-clock').textContent = `ET ${d.et_time}`;
+        const winBadge = document.getElementById('win-badge');
+        winBadge.textContent = d.in_entry_window ? 'ENTRY WINDOW OPEN' : 'OUTSIDE WINDOW';
+        winBadge.className = 'badge ' + (d.in_entry_window ? 'b-green' : 'b-amber');
+        const v = d.twil8b_verdict;
+        document.getElementById('kpi-risk').textContent = v.tail_risk;
+        document.getElementById('kpi-risk').style.color = v.tail_risk === 'HIGH' ? 'var(--red)' : (v.tail_risk === 'MED' ? 'var(--amber)' : 'var(--green)');
+        document.getElementById('kpi-regime').textContent = `Regime: ${v.preferred_regime}`;
+        document.getElementById('kpi-size').textContent = `${Number(v.size_multiplier).toFixed(2)}x`;
+        document.getElementById('kpi-blackout').textContent = `Blackout: ${v.blackout}`;
+        document.getElementById('kpi-news').textContent = d.cached_news_count;
+        document.getElementById('verdict-reason').textContent = `TwIL-8B: ${v.reason}`;
+        if (d.us_scan_status && d.us_scan_status.length > 0) {
+          document.getElementById('us-scan-info').textContent = d.us_scan_status.map(r => r.error ? `${r.symbol}: ${r.error}` : `${r.symbol} $${r.price} (${r.scanned_at}) [${r.signal}]`).join(' · ');
+        }
+        const newsEl = document.getElementById('news-list');
+        if (d.headlines && d.headlines.length > 0) {
+          newsEl.innerHTML = d.headlines.map(h => `<div class="news-item"><div class="news-meta"><span>${(h.symbols || []).join(', ') || 'MACRO'}</span><span>${h.time_str || ''}</span></div><div class="news-title">${h.headline}</div></div>`).join('');
+        }
+        const tbody = document.getElementById('sig-tbody');
+        const sigs = d.recent_signals || [];
+        document.getElementById('sig-count').textContent = `${sigs.length} signals`;
+        if (sigs.length > 0) {
+          tbody.innerHTML = sigs.map(s => {
+            const cls = s.status === 'accepted' ? 'b-green' : (s.status.includes('rejected') ? 'b-red' : 'b-amber');
+            return `<tr><td>${s.time_et}</td><td><b>${s.ticker}</b></td><td>${s.side}</td><td>$${Number(s.price).toFixed(2)}</td><td><span class="badge ${cls}">${s.status}</span></td><td>${s.detail}</td></tr>`;
+          }).join('');
+        }
+      } catch (e) { console.error(e); }
+    }
+
+    refreshState();
+    refreshHK();
+    setInterval(refreshState, 3000);
+    setInterval(refreshHK, 30000);
+  </script>
+</body>
+</html>

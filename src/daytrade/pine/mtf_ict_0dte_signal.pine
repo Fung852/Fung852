@@ -1,0 +1,131 @@
+//@version=5
+indicator("MTF ICT + KDJ/VWAP 0DTE Signal Engine", overlay=true, max_boxes_count=50)
+
+// ==========================================
+// 1. 參數設定
+// ==========================================
+emaFastLen = input.int(20, "1D Fast EMA")
+emaSlowLen = input.int(50, "1D Slow EMA")
+kdjLen     = input.int(9, "KDJ Length")
+atrLen     = input.int(14, "5m ATR Length")
+obLookback = input.int(20, "1H OB 有效回溯根數")
+dispMult   = input.float(1.5, "1H OB 位移倍數 (ATR)")
+secretKey  = input.string("YOUR_WEBHOOK_SECRET", "Webhook Secret")
+
+// ==========================================
+// 2. 宏觀趨勢層 (1D) — 嚴格防重繪 [1]
+// ==========================================
+f_dailyData() =>
+    emaF = ta.ema(close, emaFastLen)
+    emaS = ta.ema(close, emaSlowLen)
+    [mLine, mSig, _] = ta.macd(close, 12, 26, 9)
+    [emaF[1], emaS[1], mLine[1], mSig[1]]
+
+[dEmaFast, dEmaSlow, dMacdLine, dMacdSig] = request.security(
+     syminfo.tickerid, "D", f_dailyData(), lookahead=barmerge.lookahead_off)
+
+macroBull = dEmaFast > dEmaSlow and dMacdLine > 0 and dMacdLine > dMacdSig
+macroBear = dEmaFast < dEmaSlow and dMacdLine < 0 and dMacdLine < dMacdSig
+
+// ==========================================
+// 3. 中觀結構層 (1H) — ICT Order Block (含失效與過期機制)
+// ==========================================
+f_hourlyData() =>
+    atrH = ta.atr(14)
+    [open[1], high[1], low[1], close[1], open[2], high[2], low[2], close[2], atrH[1]]
+
+[hOpen, hHigh, hLow, hClose, hOpen2, hHigh2, hLow2, hClose2, hAtr] = request.security(
+     syminfo.tickerid, "60", f_hourlyData(), lookahead=barmerge.lookahead_off)
+
+hNewBar = ta.change(time("60")) != 0
+
+var float bullObHigh = na
+var float bullObLow  = na
+var int   bullObAge  = 0
+var float bearObHigh = na
+var float bearObLow  = na
+var int   bearObAge  = 0
+
+if hNewBar
+    bullObAge += 1
+    bearObAge += 1
+    // 超過 obLookback 根 1H K 線自動過期
+    if bullObAge > obLookback
+        bullObHigh := na
+        bullObLow  := na
+    if bearObAge > obLookback
+        bearObHigh := na
+        bearObLow  := na
+
+    isBullDisp = (hClose2 < hOpen2) and (hClose > hOpen) and ((hClose - hOpen) > dispMult * hAtr)
+    isBearDisp = (hClose2 > hOpen2) and (hClose < hOpen) and ((hOpen - hClose) > dispMult * hAtr)
+    if isBullDisp
+        bullObHigh := hHigh2
+        bullObLow  := hLow2
+        bullObAge  := 0
+    if isBearDisp
+        bearObHigh := hHigh2
+        bearObLow  := hLow2
+        bearObAge  := 0
+
+// 若收盤價跌破/突破 OB 邊界，視為結構失效 (Mitigated)
+if not na(bullObLow) and close < bullObLow
+    bullObHigh := na
+    bullObLow  := na
+if not na(bearObHigh) and close > bearObHigh
+    bearObHigh := na
+    bearObLow  := na
+
+inBullOB = not na(bullObLow) and low <= bullObHigh and close >= bullObLow
+inBearOB = not na(bearObHigh) and high >= bearObLow and close <= bearObHigh
+
+// ==========================================
+// 4. 微觀觸發層 (5m) — VWAP + KDJ + MACD + ATR
+// ==========================================
+vwapVal = ta.vwap(hlc3)
+atr5m   = ta.atr(atrLen)
+
+lowestLow   = ta.lowest(low, kdjLen)
+highestHigh = ta.highest(high, kdjLen)
+rsv = highestHigh != lowestLow ? 100.0 * (close - lowestLow) / (highestHigh - lowestLow) : 50.0
+var float kVal = 50.0
+var float dVal = 50.0
+kVal := (2.0 / 3.0) * nz(kVal[1], 50.0) + (1.0 / 3.0) * rsv
+dVal := (2.0 / 3.0) * nz(dVal[1], 50.0) + (1.0 / 3.0) * kVal
+jVal  = 3.0 * kVal - 2.0 * dVal
+
+[_, _, hist5m] = ta.macd(close, 12, 26, 9)
+macdBullConfirm = hist5m > hist5m[1]
+macdBearConfirm = hist5m < hist5m[1]
+
+kdjGoldenCross = ta.crossover(kVal, dVal) and jVal[1] < 25.0
+kdjDeathCross  = ta.crossunder(kVal, dVal) and jVal[1] > 75.0
+
+// 交易時段過濾 (美東 09:45 - 14:30)
+inSession = not na(time(timeframe.period, "0945-1430:23456", "America/New_York"))
+
+longTrigger  = inSession and macroBull and inBullOB and kdjGoldenCross and macdBullConfirm and close > vwapVal
+shortTrigger = inSession and macroBear and inBearOB and kdjDeathCross  and macdBearConfirm and close < vwapVal
+
+// ==========================================
+// 5. 圖表繪製與 JSON Webhook 輸出
+// ==========================================
+plot(vwapVal, "VWAP", color=color.new(color.orange, 0), linewidth=2)
+plotshape(longTrigger,  "Long Call", shape.triangleup,   location.belowbar, color.green, size=size.small)
+plotshape(shortTrigger, "Long Put",  shape.triangledown, location.abovebar, color.red,   size=size.small)
+
+if (longTrigger or shortTrigger) and barstate.isconfirmed
+    sideStr = longTrigger ? "LONG_CALL" : "LONG_PUT"
+    obH = longTrigger ? nz(bullObHigh, close) : nz(bearObHigh, close)
+    obL = longTrigger ? nz(bullObLow, close)  : nz(bearObLow, close)
+    payload = '{"secret":"' + secretKey +
+              '","ticker":"' + syminfo.ticker +
+              '","side":"' + sideStr +
+              '","price":' + str.tostring(close, "#.##") +
+              ',"atr_5m":' + str.tostring(atr5m, "#.####") +
+              ',"vwap":' + str.tostring(vwapVal, "#.##") +
+              ',"ob_high":' + str.tostring(obH, "#.##") +
+              ',"ob_low":' + str.tostring(obL, "#.##") +
+              ',"kdj_j":' + str.tostring(jVal, "#.##") +
+              ',"timestamp":' + str.tostring(timenow) + '}'
+    alert(payload, alert.freq_once_per_bar_close)
