@@ -22,6 +22,36 @@ HORIZON_LABEL = "未来约 1 小时（约 12 根 5 分钟 K 线）"
 # Scale 5m ATR → ~1h band under sqrt-time (12 five-minute bars).
 _BARS_PER_HOUR = 12
 _ATR_1H_SCALE = math.sqrt(_BARS_PER_HOUR)
+# Rough daily ATR → 5m ATR (RTH has ~78 five-minute bars; 8≈sqrt-ish coarse factor).
+_DAILY_TO_5M = 8.0
+
+
+def _atr_5m_from_daily(atr_daily: float) -> float:
+    """Unify daily→5m scaling used by stub and heuristic paths."""
+    if atr_daily <= 0 or not math.isfinite(atr_daily):
+        return 0.0
+    return atr_daily / _DAILY_TO_5M
+
+
+def _band_1h_from_atr_5m(atr_5m: float) -> float:
+    if atr_5m <= 0 or not math.isfinite(atr_5m):
+        return 0.0
+    return atr_5m * _ATR_1H_SCALE
+
+
+def _clamp_price_band(price: float, p10: float, p50: float, p90: float) -> tuple[float, float, float]:
+    """Keep equity-style bands ordered and non-negative at the floor."""
+    floor = 0.0
+    p10 = max(floor, p10)
+    p50 = max(p10, p50)
+    p90 = max(p50, p90)
+    # If everything collapsed, give a tiny symmetric stub around price.
+    if p90 <= p10:
+        eps = max(price * 0.001, 0.01)
+        p10 = max(floor, price - eps)
+        p50 = price
+        p90 = price + eps
+    return p10, p50, p90
 
 
 @dataclass
@@ -184,13 +214,18 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
 
     if thin:
         # Explicit STUB — flat-ish probs, wide band from coarse ATR guess.
-        stub_df = df_5m if df_5m is not None and len(df_5m) >= 5 else df_1d
+        use_5m = df_5m is not None and len(df_5m) >= 5
+        stub_df = df_5m if use_5m else df_1d
         stub_n = len(stub_df) if stub_df is not None else 0
-        atr_5m = _atr(stub_df, length=min(14, max(2, stub_n - 1))) if stub_n >= 3 else 0.0
+        raw_atr = _atr(stub_df, length=min(14, max(2, stub_n - 1))) if stub_n >= 3 else 0.0
+        # Daily bars need the same daily→5m conversion as the heuristic path.
+        atr_5m = raw_atr if use_5m else _atr_5m_from_daily(raw_atr)
         if atr_5m <= 0:
             atr_5m = price * 0.008
-        # Even stub bands are labeled for ~1h.
-        atr_1h = atr_5m * _ATR_1H_SCALE
+        atr_1h = _band_1h_from_atr_5m(atr_5m)
+        p10, p50, p90 = _clamp_price_band(
+            price, price - 1.2 * atr_1h, price, price + 1.2 * atr_1h
+        )
         logger.warning("[STUB] thin history for %s — neutral stub band", bundle.symbol)
         return DirectionPrediction(
             symbol=bundle.symbol,
@@ -202,9 +237,9 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
             prob_up=0.34,
             prob_down=0.34,
             prob_neutral=0.32,
-            p10=round(price - 1.2 * atr_1h, 4),
-            p50=round(price, 4),
-            p90=round(price + 1.2 * atr_1h, 4),
+            p10=round(p10, 4),
+            p50=round(p50, 4),
+            p90=round(p90, 4),
             status="STUB",
             source_badge="STUB",
             data_source=bundle.data_source,
@@ -279,13 +314,12 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
         score += 0.25 * daily_ret
         parts.append("日线趋势")
         if atr_5m <= 0:
-            # Daily ATR → rough 5m scale, then we still apply 1h sqrt scale below.
-            atr_5m = _atr(df_1d, 14) / 8.0
+            atr_5m = _atr_5m_from_daily(_atr(df_1d, 14))
 
     if atr_5m <= 0:
         atr_5m = price * 0.006
 
-    atr_1h = atr_5m * _ATR_1H_SCALE
+    atr_1h = _band_1h_from_atr_5m(atr_5m)
 
     # Soft logits → probs. Cap extremity so we never look "sure".
     score_c = _clip(score, -1.8, 1.8)
@@ -319,9 +353,12 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
 
     # Price band: ~1h horizon = 5m ATR * sqrt(12); skew p50 slightly with score.
     skew = 0.35 * score * atr_1h
-    p10 = price - 1.6 * atr_1h + min(0.0, skew)
-    p50 = price + skew
-    p90 = price + 1.6 * atr_1h + max(0.0, skew)
+    p10, p50, p90 = _clamp_price_band(
+        price,
+        price - 1.6 * atr_1h + min(0.0, skew),
+        price + skew,
+        price + 1.6 * atr_1h + max(0.0, skew),
+    )
 
     basis = "基于近期动量与波动（" + "、".join(parts) + "）" if parts else "基于近期动量与波动"
     logger.info(

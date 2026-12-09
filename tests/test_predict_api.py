@@ -11,7 +11,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from daytrade.data.bars import BarsBundle, clear_bars_cache, normalize_symbol
-from daytrade.forecast.heuristic import _clip, _same_session_return, estimate_direction
+from daytrade.forecast.heuristic import (
+    _ATR_1H_SCALE,
+    _atr_5m_from_daily,
+    _clip,
+    _same_session_return,
+    estimate_direction,
+)
 
 
 ET = ZoneInfo("America/New_York")
@@ -93,6 +99,43 @@ def test_thin_history_is_stub_not_fake_edge():
     assert pred.ok is True
     assert pred.status == "STUB"
     assert abs(pred.prob_up - pred.prob_down) < 0.05
+
+
+def test_stub_daily_atr_scaled_like_heuristic_not_multi_day_band():
+    """Thin 5m + daily ATR must daily→5m before sqrt(12); p10 >= 0."""
+    # Wide daily ranges (~$8 TR) would explode if treated as 5m then *sqrt(12).
+    # Keep daily < 30 so the thin/stub branch is taken.
+    idx = pd.date_range("2025-06-01", periods=25, freq="B", tz=ET)
+    close = pd.Series([20.0 + i * 0.05 for i in range(25)], index=idx)
+    df_1d = pd.DataFrame(
+        {
+            "open": close,
+            "high": close + 4.0,
+            "low": close - 4.0,
+            "close": close,
+            "volume": [1_000_000] * 25,
+        }
+    )
+    df_5m = _ohlcv(3, start=float(close.iloc[-1]), step=0.0)  # <5 bars → stub uses daily ATR
+    price = float(close.iloc[-1])
+    bundle = BarsBundle(
+        symbol="STUBD",
+        df_1d=df_1d,
+        df_5m=df_5m,
+        data_source="fixture",
+        as_of=df_1d.index[-1].to_pydatetime(),
+        last_price=price,
+    )
+    pred = estimate_direction(bundle)
+    assert pred.ok is True
+    assert pred.status == "STUB"
+    assert pred.p10 >= 0.0
+    half = (pred.p90 - pred.p10) / 2.0
+    # Unscaled bug: daily ATR(~8) * sqrt(12) * 1.2 ≈ 33 → multi-day span on a ~$21 name.
+    # Correct: (8/8)*sqrt(12)*1.2 ≈ 4.2 — still modest vs price.
+    assert half < price * 0.5
+    expected_5m = _atr_5m_from_daily(8.0)
+    assert expected_5m * _ATR_1H_SCALE * 1.2 < price
 
 
 def test_missing_data_no_forecast():
