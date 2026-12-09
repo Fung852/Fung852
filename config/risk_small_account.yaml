@@ -1,0 +1,13 @@
+name: small_account
+max_risk_per_trade_pct: 1.0
+max_daily_risk_pct: 3.0
+max_drawdown_pct: 15.0
+max_trades_per_symbol_per_day: 1
+max_trades_global_per_day: 2
+entry_window_start: "09:45"
+entry_window_end: "14:30"
+force_flat_et: "15:45"
+news_fail_closed: true
+forecast_fail_closed: true
+allow_averaging_losers: false
+risk_budget_usd: 50.0

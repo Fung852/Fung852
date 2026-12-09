@@ -1,0 +1,250 @@
+//@version=5
+strategy("MTF ICT + TTM Squeeze + RangeFilter + KDJ 0DTE Pro",
+     overlay=true,
+     initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=20,
+     commission_type=strategy.commission.cash_per_order,
+     commission_value=1.30,
+     slippage=2,
+     process_orders_on_close=false,
+     calc_on_every_tick=false)
+
+// ==========================================
+// 1. 參數設定
+// ==========================================
+emaFastLen   = input.int(20, "1D Fast EMA")
+emaSlowLen   = input.int(50, "1D Slow EMA")
+kdjLen       = input.int(9, "KDJ Length")
+atrLen       = input.int(14, "5m ATR Length")
+tpMult       = input.float(1.5, "止盈倍數 (ATR)")
+slMult       = input.float(1.5, "止損倍數 (ATR)")
+beMult       = input.float(1.0, "推至保本觸發倍數 (ATR)")
+volMult      = input.float(1.2, "放量確認倍數 (20均量)")
+maxVwapDist  = input.float(0.8, "VWAP 最大偏離 (ATR)")
+obLookback   = input.int(20, "1H OB 有效回溯根數")
+dispMult     = input.float(1.5, "1H OB 位移倍數 (ATR)")
+useSqzFilter = input.bool(true, "啟用 TTM Squeeze 釋放過濾")
+useRngFilter = input.bool(true, "啟用 Range Filter 橫盤過濾")
+secretKey    = input.string("YOUR_WEBHOOK_SECRET", "Webhook Secret")
+
+// ==========================================
+// 2. 宏觀趨勢層 (1D) — 嚴格防重繪 [1]
+// ==========================================
+f_dailyData() =>
+    emaF = ta.ema(close, emaFastLen)
+    emaS = ta.ema(close, emaSlowLen)
+    [mLine, mSig, _] = ta.macd(close, 12, 26, 9)
+    [emaF[1], emaS[1], mLine[1], mSig[1]]
+
+[dEmaFast, dEmaSlow, dMacdLine, dMacdSig] = request.security(
+     syminfo.tickerid, "D", f_dailyData(), lookahead=barmerge.lookahead_off)
+
+macroBull = dEmaFast > dEmaSlow and dMacdLine > 0 and dMacdLine > dMacdSig
+macroBear = dEmaFast < dEmaSlow and dMacdLine < 0 and dMacdLine < dMacdSig
+
+// ==========================================
+// 3. 中觀結構層 (1H) — ICT Order Block
+// ==========================================
+f_hourlyData() =>
+    atrH = ta.atr(14)
+    [open[1], high[1], low[1], close[1], open[2], high[2], low[2], close[2], atrH[1]]
+
+[hOpen, hHigh, hLow, hClose, hOpen2, hHigh2, hLow2, hClose2, hAtr] = request.security(
+     syminfo.tickerid, "60", f_hourlyData(), lookahead=barmerge.lookahead_off)
+
+hNewBar = ta.change(time("60")) != 0
+
+var float bullObHigh = na
+var float bullObLow  = na
+var int   bullObAge  = 0
+var float bearObHigh = na
+var float bearObLow  = na
+var int   bearObAge  = 0
+
+if hNewBar
+    bullObAge += 1
+    bearObAge += 1
+    if bullObAge > obLookback
+        bullObHigh := na
+        bullObLow  := na
+    if bearObAge > obLookback
+        bearObHigh := na
+        bearObLow  := na
+
+    isBullDisp = (hClose2 < hOpen2) and (hClose > hOpen) and ((hClose - hOpen) > dispMult * hAtr)
+    isBearDisp = (hClose2 > hOpen2) and (hClose < hOpen) and ((hOpen - hClose) > dispMult * hAtr)
+    if isBullDisp
+        bullObHigh := hHigh2
+        bullObLow  := hLow2
+        bullObAge  := 0
+    if isBearDisp
+        bearObHigh := hHigh2
+        bearObLow  := hLow2
+        bearObAge  := 0
+
+if not na(bullObLow) and close < bullObLow
+    bullObHigh := na
+    bullObLow  := na
+if not na(bearObHigh) and close > bearObHigh
+    bearObHigh := na
+    bearObLow  := na
+
+inBullOB = not na(bullObLow) and low <= bullObHigh and close >= bullObLow
+inBearOB = not na(bearObHigh) and high >= bearObLow and close <= bearObHigh
+
+// ==========================================
+// 4. Alorse 核心模組融合：TTM Squeeze + Range Filter + MACD 背馳
+// ==========================================
+// 4A. TTM Squeeze (BB 20,2.0 vs KC 20,1.5)
+basis    = ta.sma(close, 20)
+dev      = 2.0 * ta.stdev(close, 20)
+upperBB  = basis + dev
+lowerBB  = basis - dev
+maKC     = ta.sma(close, 20)
+rangeKC  = 1.5 * ta.sma(ta.tr, 20)
+upperKC  = maKC + rangeKC
+lowerKC  = maKC - rangeKC
+sqzOn    = (lowerBB > lowerKC) and (upperBB < upperKC)
+sqzOff   = (lowerBB < lowerKC) and (upperBB > upperKC)
+sqzMom   = ta.linreg(close - math.avg(math.avg(ta.highest(high, 20), ta.lowest(low, 20)), ta.sma(close, 20)), 20, 0)
+
+sqzBullOK = not useSqzFilter or (not sqzOn and sqzMom > 0 and sqzMom > sqzMom[1])
+sqzBearOK = not useSqzFilter or (not sqzOn and sqzMom < 0 and sqzMom < sqzMom[1])
+
+// 4B. Range Filter (濾除橫盤雜訊)
+f_smoothRng(src, t, m) =>
+    wper = t * 2 - 1
+    avrng = ta.ema(math.abs(src - src[1]), t)
+    ta.ema(avrng, wper) * m
+
+smrng = f_smoothRng(close, 27, 2.0)
+var float rngFilt = close
+rngFilt := close > nz(rngFilt[1]) ? (close - smrng < nz(rngFilt[1]) ? nz(rngFilt[1]) : close - smrng) : (close + smrng > nz(rngFilt[1]) ? nz(rngFilt[1]) : close + smrng)
+var int rngDir = 0
+rngDir := rngFilt > rngFilt[1] ? 1 : (rngFilt < rngFilt[1] ? -1 : nz(rngDir[1]))
+
+rngBullOK = not useRngFilter or rngDir == 1
+rngBearOK = not useRngFilter or rngDir == -1
+
+// 4C. MACD Divergence (Pivot 確認，零未來函數)
+[macd5m, _, hist5m] = ta.macd(close, 12, 26, 9)
+plFound = not na(ta.pivotlow(macd5m, 5, 2))
+phFound = not na(ta.pivothigh(macd5m, 5, 2))
+macdPrevLow  = ta.valuewhen(plFound, macd5m[2], 1)
+pricePrevLow = ta.valuewhen(plFound, low[2], 1)
+bullMacdDiv  = plFound and (low[2] < pricePrevLow) and (macd5m[2] > macdPrevLow)
+macdPrevHigh  = ta.valuewhen(phFound, macd5m[2], 1)
+pricePrevHigh = ta.valuewhen(phFound, high[2], 1)
+bearMacdDiv   = phFound and (high[2] > pricePrevHigh) and (macd5m[2] < macdPrevHigh)
+
+var bool recentBullDiv = false
+var bool recentBearDiv = false
+if bullMacdDiv
+    recentBullDiv := true
+if bearMacdDiv
+    recentBearDiv := true
+if ta.change(time("D")) != 0
+    recentBullDiv := false
+    recentBearDiv := false
+
+// ==========================================
+// 5. 微觀觸發層 (5m) — VWAP + KDJ + 放量 + ATR
+// ==========================================
+vwapVal = ta.vwap(hlc3)
+atr5m   = ta.atr(atrLen)
+volOK   = volume > ta.sma(volume, 20) * volMult
+
+lowestLow   = ta.lowest(low, kdjLen)
+highestHigh = ta.highest(high, kdjLen)
+rsv = highestHigh != lowestLow ? 100.0 * (close - lowestLow) / (highestHigh - lowestLow) : 50.0
+var float kVal = 50.0
+var float dVal = 50.0
+kVal := (2.0 / 3.0) * nz(kVal[1], 50.0) + (1.0 / 3.0) * rsv
+dVal := (2.0 / 3.0) * nz(dVal[1], 50.0) + (1.0 / 3.0) * kVal
+jVal  = 3.0 * kVal - 2.0 * dVal
+
+macdBullConfirm = hist5m > hist5m[1]
+macdBearConfirm = hist5m < hist5m[1]
+kdjGoldenCross  = ta.crossover(kVal, dVal) and jVal[1] < 25.0
+kdjDeathCross   = ta.crossunder(kVal, dVal) and jVal[1] > 75.0
+
+vwapBullOK = close > vwapVal and (close - vwapVal) <= maxVwapDist * atr5m
+vwapBearOK = close < vwapVal and (vwapVal - close) <= maxVwapDist * atr5m
+
+// 黃金視窗 (美東 09:50 - 11:30 入場，15:45 強平)
+inSession   = not na(time(timeframe.period, "0950-1130:23456", "America/New_York"))
+isForceExit = not na(time(timeframe.period, "1545-1600:23456", "America/New_York"))
+
+var bool tradedToday = false
+if ta.change(time("D")) != 0
+    tradedToday := false
+
+longTrigger  = inSession and not tradedToday and strategy.position_size == 0 and macroBull and inBullOB and (kdjGoldenCross or recentBullDiv) and macdBullConfirm and vwapBullOK and volOK and sqzBullOK and rngBullOK
+shortTrigger = inSession and not tradedToday and strategy.position_size == 0 and macroBear and inBearOB and (kdjDeathCross or recentBearDiv) and macdBearConfirm and vwapBearOK and volOK and sqzBearOK and rngBearOK
+
+// ==========================================
+// 6. Strategy Tester 下單、保本推止損與 15:45 ET 強平
+// ==========================================
+var float entryPx = na
+var float curSL   = na
+var float curTP   = na
+var float curBE   = na
+
+if longTrigger
+    tradedToday := true
+    entryPx := close
+    curTP   := close + tpMult * atr5m
+    curSL   := math.min(nz(bullObLow, close - slMult * atr5m), close - slMult * atr5m)
+    curBE   := close + beMult * atr5m
+    strategy.entry("Long Call", strategy.long)
+
+if shortTrigger
+    tradedToday := true
+    entryPx := close
+    curTP   := close - tpMult * atr5m
+    curSL   := math.max(nz(bearObHigh, close + slMult * atr5m), close + slMult * atr5m)
+    curBE   := close - beMult * atr5m
+    strategy.entry("Long Put", strategy.short)
+
+// +1.0x ATR 觸發保本止損
+if strategy.position_size > 0
+    if high >= curBE
+        curSL := math.max(curSL, entryPx)
+    strategy.exit("Exit Long", "Long Call", limit=curTP, stop=curSL)
+
+if strategy.position_size < 0
+    if low <= curBE
+        curSL := math.min(curSL, entryPx)
+    strategy.exit("Exit Short", "Long Put", limit=curTP, stop=curSL)
+
+if isForceExit and strategy.position_size != 0
+    strategy.close_all(comment="15:45 ET Force Exit")
+
+// ==========================================
+// 7. 圖表繪製與強化版 JSON Webhook 輸出
+// ==========================================
+plot(vwapVal, "VWAP", color=color.new(color.orange, 0), linewidth=2)
+plot(rngFilt, "Range Filter", color=rngDir == 1 ? color.teal : color.fuchsia, linewidth=1)
+plotshape(longTrigger,  "Long Call", shape.triangleup,   location.belowbar, color.green, size=size.small)
+plotshape(shortTrigger, "Long Put",  shape.triangledown, location.abovebar, color.red,   size=size.small)
+
+if (longTrigger or shortTrigger) and barstate.isconfirmed
+    sideStr = longTrigger ? "LONG_CALL" : "LONG_PUT"
+    obH     = longTrigger ? nz(bullObHigh, close) : nz(bearObHigh, close)
+    obL     = longTrigger ? nz(bullObLow, close)  : nz(bearObLow, close)
+    divFlag = longTrigger ? recentBullDiv : recentBearDiv
+    payload = '{"secret":"' + secretKey +
+              '","ticker":"' + syminfo.ticker +
+              '","side":"' + sideStr +
+              '","price":' + str.tostring(close, "#.##") +
+              ',"atr_5m":' + str.tostring(atr5m, "#.####") +
+              ',"vwap":' + str.tostring(vwapVal, "#.##") +
+              ',"ob_high":' + str.tostring(obH, "#.##") +
+              ',"ob_low":' + str.tostring(obL, "#.##") +
+              ',"kdj_j":' + str.tostring(jVal, "#.##") +
+              ',"squeeze_off":' + str.tostring(sqzOff) +
+              ',"range_dir":' + str.tostring(rngDir) +
+              ',"macd_div":' + str.tostring(divFlag) +
+              ',"timestamp":' + str.tostring(timenow) + '}'
+    alert(payload, alert.freq_once_per_bar_close)
