@@ -12,6 +12,7 @@ import math
 import os
 import sys
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -27,6 +28,18 @@ _MODEL_TOKENIZER = {
     "NeoQuasar/Kronos-mini": "NeoQuasar/Kronos-Tokenizer-2k",
     "NeoQuasar/Kronos-small": "NeoQuasar/Kronos-Tokenizer-base",
     "NeoQuasar/Kronos-base": "NeoQuasar/Kronos-Tokenizer-base",
+}
+
+# Client-safe error codes only — never put str(exc) / paths / HF blobs in API JSON.
+_PUBLIC_ERROR_DETAIL = {
+    "disabled": "KRONOS_ENABLED=false",
+    "forecast_timeout": "Kronos timed out",
+    "model_busy": "Kronos busy",
+    "model_unavailable": "Kronos model unavailable",
+    "model_load_failed": "Kronos model unavailable",
+    "inference_error": "Kronos inference error",
+    "empty_result": "Kronos returned no result",
+    "invalid_input": "Invalid OHLCV for Kronos",
 }
 
 
@@ -50,11 +63,16 @@ class KronosInferResult:
 
 
 _predictor_lock = threading.Lock()
-# Serialize model forwards (load lock alone is not enough under concurrent /api/predict).
+# Serialize model forwards when max concurrent > 1.
 _infer_lock = threading.Lock()
 _predictor: Any = None
 _predictor_model_id: str | None = None
+# Sticky failure is a *public code* only (never raw exception text / paths).
 _load_error: str | None = None
+
+_runtime_lock = threading.Lock()
+_job_slots: threading.Semaphore | None = None
+_pool: ThreadPoolExecutor | None = None
 
 
 def kronos_enabled() -> bool:
@@ -101,12 +119,24 @@ def kronos_sample_count() -> int:
     return max(1, min(8, int(os.getenv("KRONOS_SAMPLE_COUNT", "3"))))
 
 
+def kronos_max_concurrent() -> int:
+    """In-flight Kronos job cap (1–2, default 1).
+
+    Timed-out jobs keep their slot until the pool worker finishes, so later
+    requests get `model_busy` immediately instead of queuing abandoned full
+    inferences behind `_infer_lock`.
+    """
+    return max(1, min(2, int(os.getenv("KRONOS_MAX_CONCURRENT", "1"))))
+
+
 def kronos_repo_path() -> str | None:
     path = os.getenv("KRONOS_REPO_PATH", "").strip()
     return path or None
 
 
-def _no_forecast(*, detail: str, error: str | None = None) -> KronosInferResult:
+def _public_error(code: str) -> KronosInferResult:
+    """NO_FORECAST with allowlisted code/detail only (safe for API / basis)."""
+    safe = code if code in _PUBLIC_ERROR_DETAIL else "inference_error"
     return KronosInferResult(
         status="NO_FORECAST",
         source="kronos",
@@ -118,9 +148,18 @@ def _no_forecast(*, detail: str, error: str | None = None) -> KronosInferResult:
         prob_neutral=0.0,
         usable_as_live_gate=False,
         model_id=kronos_model_id(),
-        detail=detail,
-        error=error or detail,
+        detail=_PUBLIC_ERROR_DETAIL[safe],
+        error=safe,
     )
+
+
+def _no_forecast(*, detail: str, error: str | None = None) -> KronosInferResult:
+    """Prefer `_public_error(code)`. Kept for callers that pass known codes."""
+    code = error or detail
+    if code in _PUBLIC_ERROR_DETAIL:
+        return _public_error(code)
+    logger.warning("[NO_FORECAST] non-public detail suppressed: %s", detail)
+    return _public_error("inference_error")
 
 
 def _ensure_repo_on_path() -> None:
@@ -153,12 +192,29 @@ def _import_kronos_classes():
 
 
 def reset_kronos_predictor() -> None:
-    """Test helper: drop cached predictor / load error."""
-    global _predictor, _predictor_model_id, _load_error
+    """Test helper: drop cached predictor / load error / job pool."""
+    global _predictor, _predictor_model_id, _load_error, _pool, _job_slots
     with _predictor_lock:
         _predictor = None
         _predictor_model_id = None
         _load_error = None
+    with _runtime_lock:
+        if _pool is not None:
+            _pool.shutdown(wait=False, cancel_futures=False)
+            _pool = None
+        _job_slots = None
+
+
+def _ensure_runtime() -> tuple[threading.Semaphore, ThreadPoolExecutor]:
+    """Lazy singleton pool + job slots (bounded concurrency)."""
+    global _pool, _job_slots
+    with _runtime_lock:
+        n = kronos_max_concurrent()
+        if _pool is None or _job_slots is None:
+            _job_slots = threading.Semaphore(n)
+            _pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="kronos")
+        assert _job_slots is not None and _pool is not None
+        return _job_slots, _pool
 
 
 def _load_predictor_unlocked():
@@ -188,7 +244,7 @@ def _load_predictor_unlocked():
 
 
 def get_or_load_predictor(*, force: bool = False):
-    """Lazy-load singleton predictor. Returns None on failure (sets _load_error)."""
+    """Lazy-load singleton predictor. Returns None on failure (sets sticky code)."""
     global _load_error
     if force:
         reset_kronos_predictor()
@@ -200,8 +256,9 @@ def get_or_load_predictor(*, force: bool = False):
         try:
             return _load_predictor_unlocked()
         except Exception as exc:
-            _load_error = str(exc)
-            logger.warning("[NO_FORECAST] Kronos load failed: %s", exc)
+            # Sticky code only — log raw paths/HF text server-side, never store them.
+            _load_error = "model_load_failed"
+            logger.warning("[NO_FORECAST] Kronos load failed: %s", exc, exc_info=True)
             return None
 
 
@@ -289,20 +346,22 @@ def _probs_from_closes(
 
 
 def _infer_sync(ohlcv: Any, horizon_bars: int) -> KronosInferResult:
-    """Run one Kronos forecast. Caller must already own timeout/threading policy.
+    """Run one Kronos forecast on a pool worker.
 
-    `_infer_lock` serializes forwards on the shared predictor so concurrent
-    `/api/predict` requests cannot interleave torch state.
+    `_infer_lock` serializes forwards on the shared predictor.
     """
     with _infer_lock:
         predictor = get_or_load_predictor()
         if predictor is None:
-            return _no_forecast(
-                detail="Kronos model unavailable",
-                error=_load_error or "predictor_not_loaded",
-            )
+            # Sticky `_load_error` is already a public code; never echo raw exc.
+            return _public_error(_load_error or "model_unavailable")
 
-        df = _prepare_ohlcv(ohlcv)
+        try:
+            df = _prepare_ohlcv(ohlcv)
+        except Exception as exc:
+            logger.warning("[NO_FORECAST] invalid Kronos OHLCV: %s", exc, exc_info=True)
+            return _public_error("invalid_input")
+
         lookback = min(
             kronos_lookback(), len(df), int(getattr(predictor, "max_context", 512))
         )
@@ -363,7 +422,7 @@ def _infer_sync(ohlcv: Any, horizon_bars: int) -> KronosInferResult:
             prob_up += excess * 0.4
         total = prob_up + prob_down + prob_neutral
         if total <= 0:
-            return _no_forecast(detail="Kronos produced empty probability mass")
+            return _public_error("empty_result")
         prob_up, prob_down, prob_neutral = (
             prob_up / total,
             prob_down / total,
@@ -395,44 +454,61 @@ def _infer_sync(ohlcv: Any, horizon_bars: int) -> KronosInferResult:
 
 
 def infer_direction_probs(ohlcv: Any, horizon_bars: int = 12) -> dict:
-    """Run Kronos inference with a hard timeout.
+    """Run Kronos inference with a hard timeout and bounded concurrency.
 
-    Returns a dict always. On disable / timeout / error → status=NO_FORECAST
-    with zeroed probs (never fabricated edge).
+    Returns a dict always. On disable / timeout / busy / error → status=NO_FORECAST
+    with zeroed probs and *public* error codes only (never fabricated edge,
+    never raw exception text).
 
-    Timeout returns promptly: a daemon worker is detached (no
-    ThreadPoolExecutor shutdown(wait=True) that would block until inference
-    finishes). The abandoned worker may still hold `_infer_lock` until done.
+    Concurrency: non-blocking job slot (Semaphore). If busy → `model_busy` and
+    no new thread. Timed-out jobs keep the slot until the pool worker finishes
+    (done-callback release) so waiters cannot pile unboundedly.
     """
     if not kronos_enabled():
-        return _no_forecast(detail="KRONOS_ENABLED=false").as_dict()
+        return _public_error("disabled").as_dict()
 
     timeout = kronos_timeout_sec()
-    box: dict[str, Any] = {}
+    slots, pool = _ensure_runtime()
+    if not slots.acquire(blocking=False):
+        logger.warning("[NO_FORECAST] Kronos busy — refusing new job")
+        return _public_error("model_busy").as_dict()
 
-    def _runner() -> None:
+    release_lock = threading.Lock()
+    released = False
+
+    def _release_slot() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+            slots.release()
+
+    fut: Future = pool.submit(_infer_sync, ohlcv, horizon_bars)
+
+    def _on_done(done: Future) -> None:
         try:
-            box["result"] = _infer_sync(ohlcv, horizon_bars)
-        except Exception as exc:  # noqa: BLE001 — surface as NO_FORECAST
-            box["error"] = exc
+            done.exception()
+        except Exception:
+            pass
+        _release_slot()
 
-    thr = threading.Thread(target=_runner, name="kronos-infer", daemon=True)
-    thr.start()
-    thr.join(timeout=timeout)
-    if thr.is_alive():
+    try:
+        result = fut.result(timeout=timeout)
+    except FuturesTimeout:
+        # Keep slot until worker completes; do not spawn another waiter thread.
+        fut.add_done_callback(_on_done)
         logger.warning(
-            "[NO_FORECAST] Kronos inference timed out after %.1fs (worker detached)",
+            "[NO_FORECAST] Kronos inference timed out after %.1fs (slot held until done)",
             timeout,
         )
-        return _no_forecast(
-            detail=f"forecast_timeout after {timeout:.1f}s",
-            error="forecast_timeout",
-        ).as_dict()
-    if "error" in box:
-        exc = box["error"]
-        logger.warning("[NO_FORECAST] Kronos inference error: %s", exc)
-        return _no_forecast(detail="Kronos inference error", error=str(exc)).as_dict()
-    result = box.get("result")
-    if result is None:
-        return _no_forecast(detail="Kronos returned no result", error="empty_result").as_dict()
+        return _public_error("forecast_timeout").as_dict()
+    except Exception as exc:
+        _release_slot()
+        logger.warning("[NO_FORECAST] Kronos inference error: %s", exc, exc_info=True)
+        return _public_error("inference_error").as_dict()
+
+    _release_slot()
+    if not isinstance(result, KronosInferResult):
+        return _public_error("empty_result").as_dict()
     return result.as_dict()

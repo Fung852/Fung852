@@ -70,6 +70,7 @@ export KRONOS_REPO_PATH=/path/to/Kronos
 export KRONOS_MODEL=NeoQuasar/Kronos-mini
 export KRONOS_DEVICE=cpu          # 或 auto / cuda:0
 export KRONOS_TIMEOUT_SEC=8       # 超時 → 啟發式 + 徽章仍為「启发式」
+export KRONOS_MAX_CONCURRENT=1    # 同時推理上限；繁忙則啟發式
 ```
 
 首次運行會從 Hugging Face 拉權重。`/health` 可看 `kronos_enabled` / `kronos_available`。
@@ -86,6 +87,7 @@ export KRONOS_TIMEOUT_SEC=8       # 超時 → 啟發式 + 徽章仍為「启发
 | `KRONOS_TOKENIZER` | （依模型） | 可覆寫；mini→Tokenizer-2k |
 | `KRONOS_DEVICE` | `auto` | `cpu` / `cuda:0` / `mps` |
 | `KRONOS_TIMEOUT_SEC` | `8` | 推理超時秒數 → fail-soft 啟發式 |
+| `KRONOS_MAX_CONCURRENT` | `1` | 同時 Kronos 任務上限（1–2）；滿則 `model_busy` → 啟發式 |
 | `KRONOS_LOOKBACK` | `256` | 輸入 K 線根數 |
 | `KRONOS_SAMPLE_COUNT` | `3` | 採樣次數（分位 / 方向概率） |
 | `WEBHOOK_HOST` | `127.0.0.1` | 僅本機 |

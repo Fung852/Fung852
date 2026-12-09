@@ -117,14 +117,18 @@ def predict_direction(bundle: BarsBundle, *, horizon: str = "1h") -> DirectionPr
                     as_of_et=as_of_et,
                     horizon=horizon,
                 )
-            # Timeout / load fail / empty → fall back, never return fake KRONOS.
-            err = kr.get("error") or kr.get("detail") or "unavailable"
-            if err == "forecast_timeout" or "timeout" in str(err).lower():
+            # Timeout / busy / load fail → fall back. Never interpolate raw err into basis.
+            err = str(kr.get("error") or "")
+            if err == "forecast_timeout":
                 kronos_note = "Kronos 超时，已回退启发式"
+            elif err == "model_busy":
+                kronos_note = "Kronos 繁忙，已回退启发式"
             else:
-                kronos_note = f"Kronos 不可用（{err}），已回退启发式"
+                kronos_note = "Kronos 暂不可用，已回退启发式"
             logger.warning(
-                "[HEURISTIC] Kronos fail-soft for %s: %s", bundle.symbol, kronos_note
+                "[HEURISTIC] Kronos fail-soft for %s code=%s",
+                bundle.symbol,
+                err or "unknown",
             )
 
     pred = estimate_direction(bundle)
