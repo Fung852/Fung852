@@ -1,0 +1,171 @@
+"""Tests for /api/predict — any-ticker heuristic/stub direction MVP."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+
+from daytrade.data.bars import BarsBundle, clear_bars_cache, normalize_symbol
+from daytrade.forecast.heuristic import estimate_direction
+
+
+ET = ZoneInfo("America/New_York")
+
+
+def _ohlcv(n: int = 80, start: float = 100.0, step: float = 0.1) -> pd.DataFrame:
+    idx = pd.date_range("2026-01-02 09:30", periods=n, freq="5min", tz=ET)
+    close = pd.Series([start + i * step for i in range(n)], index=idx)
+    high = close + 0.2
+    low = close - 0.2
+    open_ = close.shift(1).fillna(close.iloc[0])
+    vol = pd.Series([1_000_000] * n, index=idx)
+    return pd.DataFrame(
+        {"open": open_, "high": high, "low": low, "close": close, "volume": vol}
+    )
+
+
+def test_normalize_symbol():
+    assert normalize_symbol(" aapl ") == "AAPL"
+    assert normalize_symbol("BRK.B") == "BRK.B"
+    assert normalize_symbol("") is None
+    assert normalize_symbol("bad ticker!") is None
+    assert normalize_symbol(None) is None
+
+
+def test_heuristic_from_bars_is_calibrated():
+    df_5m = _ohlcv(80, start=100.0, step=0.15)  # mild uptrend
+    df_1d = _ohlcv(60, start=90.0, step=0.4)
+    # daily needs day frequency-ish; reuse values is fine for unit test
+    bundle = BarsBundle(
+        symbol="TEST",
+        df_1d=df_1d,
+        df_5m=df_5m,
+        data_source="fixture",
+        as_of=datetime.now(ET),
+        last_price=float(df_5m["close"].iloc[-1]),
+    )
+    pred = estimate_direction(bundle)
+    assert pred.ok is True
+    assert pred.status == "HEURISTIC"
+    assert pred.source_badge == "启发式"
+    assert pred.prob_up + pred.prob_down + pred.prob_neutral == pytest.approx(1.0, abs=0.01)
+    assert pred.prob_up <= 0.68 + 1e-9
+    assert pred.prob_down <= 0.68 + 1e-9
+    assert pred.p10 < pred.p50 < pred.p90
+    assert "非投资建议" in pred.disclaimer
+
+
+def test_thin_history_is_stub_not_fake_edge():
+    df = _ohlcv(8, start=50.0, step=0.0)
+    bundle = BarsBundle(
+        symbol="THIN",
+        df_1d=pd.DataFrame(columns=["open", "high", "low", "close", "volume"]),
+        df_5m=df,
+        data_source="fixture",
+        as_of=datetime.now(ET),
+        last_price=50.0,
+    )
+    pred = estimate_direction(bundle)
+    assert pred.ok is True
+    assert pred.status == "STUB"
+    assert abs(pred.prob_up - pred.prob_down) < 0.05
+
+
+def test_missing_data_no_forecast():
+    bundle = BarsBundle(
+        symbol="ZZZZ",
+        df_1d=pd.DataFrame(columns=["open", "high", "low", "close", "volume"]),
+        df_5m=pd.DataFrame(columns=["open", "high", "low", "close", "volume"]),
+        data_source="none",
+        as_of=datetime.now(ET),
+        last_price=0.0,
+        error="找不到该代码或暂无行情数据",
+    )
+    pred = estimate_direction(bundle)
+    assert pred.ok is False
+    assert pred.status == "NO_FORECAST"
+    assert pred.error_code == "NO_DATA"
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    clear_bars_cache()
+    import daytrade.app as app_mod
+
+    monkeypatch.setenv("ALPACA_API_KEY", "")
+    monkeypatch.setenv("ALPACA_API_SECRET", "")
+    app_mod.ALPACA_KEY = ""
+    app_mod.ALPACA_SECRET = ""
+    app_mod._predict_hits.clear()
+
+    df_5m = _ohlcv(60, start=180.0, step=0.05)
+    df_1d = _ohlcv(60, start=150.0, step=0.3)
+
+    def fake_fetch(symbol, api_key=None, api_secret=None, use_cache=True):
+        if symbol == "BADX":
+            return BarsBundle(
+                symbol=symbol,
+                df_1d=pd.DataFrame(columns=["open", "high", "low", "close", "volume"]),
+                df_5m=pd.DataFrame(columns=["open", "high", "low", "close", "volume"]),
+                data_source="yfinance",
+                as_of=datetime.now(ET),
+                last_price=0.0,
+                error="找不到该代码或暂无行情数据",
+            )
+        return BarsBundle(
+            symbol=symbol,
+            df_1d=df_1d,
+            df_5m=df_5m,
+            data_source="yfinance",
+            as_of=df_5m.index[-1].to_pydatetime(),
+            last_price=float(df_5m["close"].iloc[-1]),
+        )
+
+    monkeypatch.setattr(app_mod, "fetch_symbol_bars", fake_fetch)
+    return TestClient(app_mod.app)
+
+
+def test_api_predict_ok(client):
+    res = client.get("/api/predict", params={"symbol": "aapl"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["symbol"] == "AAPL"
+    assert body["status"] in {"HEURISTIC", "STUB"}
+    assert body["source_badge"]
+    assert "p10" in body and "p50" in body and "p90" in body
+    assert body["prob_up"] <= 0.68
+    assert "非投资建议" in body["disclaimer"]
+
+
+def test_api_predict_invalid_symbol(client):
+    res = client.get("/api/predict", params={"symbol": "!!!"})
+    assert res.status_code == 400
+    body = res.json()
+    assert body["ok"] is False
+    assert body["error_code"] == "INVALID_SYMBOL"
+    assert body["status"] == "NO_FORECAST"
+
+
+def test_api_predict_not_found(client):
+    res = client.get("/api/predict", params={"symbol": "BADX"})
+    assert res.status_code == 404
+    body = res.json()
+    assert body["ok"] is False
+    assert body["status"] == "NO_FORECAST"
+
+
+def test_home_serves_predict_shell(client):
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "北星" in res.text
+    assert "/api/predict" in res.text
+
+
+def test_dashboard_still_available(client):
+    res = client.get("/dashboard")
+    assert res.status_code == 200
