@@ -25,7 +25,7 @@ def forecast_enabled() -> bool:
 @dataclass
 class StubForecast:
     source: str
-    status: str  # STUB | NO_FORECAST | LIVE (Phase1+)
+    status: str  # STUB | NO_FORECAST | KRONOS (predict path) | LIVE
     p10: float
     p50: float
     p90: float

@@ -27,8 +27,10 @@ from pydantic import BaseModel
 from daytrade.data.bars import fetch_symbol_bars, normalize_symbol
 from daytrade.execution.alpaca_paper import AlpacaPaperAdapter
 from daytrade.execution.state_machine import DryRunStateMachine
-from daytrade.forecast.heuristic import DISCLAIMER, estimate_direction
+from daytrade.forecast.heuristic import DISCLAIMER
+from daytrade.forecast.predict_engine import predict_direction
 from daytrade.forecast.kronos_stub import get_forecast, stub_gate_allowed, forecast_enabled
+from daytrade.forecast import kronos_infer
 from daytrade.narrative.finbert_filter import filter_headlines
 from daytrade.narrative.news_stream import NEWS_CACHE, run_alpaca_news_stream
 from daytrade.pricing.spreads import price_debit_spread
@@ -587,11 +589,11 @@ def serve_dashboard():
 
 @app.get("/api/predict")
 async def api_predict(request: Request, symbol: str = "", horizon: str = "1h"):
-    """Any US ticker → heuristic/stub direction probs + p10/50/90.
+    """Any US ticker → Kronos (optional) or heuristic direction probs + p10/50/90.
 
-    Honest badges: HEURISTIC / STUB / NO_FORECAST. No fake high confidence.
+    Honest badges: KRONOS / HEURISTIC / STUB / NO_FORECAST. No fake high confidence.
+    Kronos timeout/unavailable → fail-soft heuristic (never silent fake Kronos probs).
     """
-    _ = horizon  # reserved for Phase B horizons; MVP fixed ~1h label
     if not _predict_rate_ok(_client_ip(request)):
         return JSONResponse(
             {
@@ -623,7 +625,7 @@ async def api_predict(request: Request, symbol: str = "", horizon: str = "1h"):
     bundle = await asyncio.to_thread(
         fetch_symbol_bars, sym, api_key=ALPACA_KEY, api_secret=ALPACA_SECRET
     )
-    prediction = estimate_direction(bundle)
+    prediction = await asyncio.to_thread(predict_direction, bundle, horizon=horizon)
     payload = prediction.as_dict()
     if prediction.ok:
         status = 200
@@ -646,6 +648,10 @@ def health_check():
         "scanner": "internal_alpaca_5m",
         "allow_stub_forecast_gate": stub_gate_allowed(),
         "forecast_enabled": forecast_enabled(),
+        "kronos_enabled": kronos_infer.kronos_enabled(),
+        "kronos_model": kronos_infer.kronos_model_id(),
+        "kronos_available": kronos_infer.kronos_available(),
+        "kronos_timeout_sec": kronos_infer.kronos_timeout_sec(),
         "cached_news_count": len(NEWS_CACHE.headlines),
         "twil8b_tail_risk": v.tail_risk,
         "paper_adapter": PAPER_ADAPTER.health(),
