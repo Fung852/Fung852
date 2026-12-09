@@ -332,7 +332,8 @@ def test_trusted_proxy_uses_rightmost_xff_not_leftmost(client, monkeypatch):
     assert "203.0.113.1" not in app_mod._predict_hits
 
 
-def test_trusted_proxy_prefers_x_real_ip(client, monkeypatch):
+def test_trusted_proxy_ignores_spoofed_x_real_ip(client, monkeypatch):
+    """X-Real-IP must not key buckets — many proxies forward it untouched."""
     import daytrade.app as app_mod
 
     monkeypatch.setattr(app_mod, "PREDICT_RATE_LIMIT", 2)
@@ -344,8 +345,9 @@ def test_trusted_proxy_prefers_x_real_ip(client, monkeypatch):
             "/api/predict",
             params={"symbol": "AAPL"},
             headers={
+                # Proxy appends real client; attacker rotates X-Real-IP + leftmost XFF
                 "X-Forwarded-For": f"203.0.113.{i}, 198.51.100.99",
-                "X-Real-IP": "203.0.113.50",
+                "X-Real-IP": f"203.0.113.{i + 50}",
             },
         )
         if i < 2:
@@ -353,4 +355,26 @@ def test_trusted_proxy_prefers_x_real_ip(client, monkeypatch):
         else:
             assert res.status_code == 429
 
-    assert list(app_mod._predict_hits.keys()) == ["203.0.113.50"]
+    assert list(app_mod._predict_hits.keys()) == ["198.51.100.99"]
+    assert "203.0.113.50" not in app_mod._predict_hits
+
+
+def test_trusted_proxy_without_xff_falls_back_to_peer(client, monkeypatch):
+    import daytrade.app as app_mod
+
+    monkeypatch.setattr(app_mod, "PREDICT_RATE_LIMIT", 2)
+    monkeypatch.setattr(app_mod, "_TRUST_PROXY_IPS", {"testclient"})
+    app_mod._predict_hits.clear()
+
+    for i in range(3):
+        res = client.get(
+            "/api/predict",
+            params={"symbol": "AAPL"},
+            headers={"X-Real-IP": f"203.0.113.{i}"},
+        )
+        if i < 2:
+            assert res.status_code == 200
+        else:
+            assert res.status_code == 429
+
+    assert list(app_mod._predict_hits.keys()) == ["testclient"]

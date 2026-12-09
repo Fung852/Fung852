@@ -521,20 +521,21 @@ def _client_ip(request: Request) -> str:
     """Rate-limit identity: socket peer by default.
 
     Forwarding headers are ignored unless the direct peer is listed in
-    TRUST_PROXY_IPS. When trusted, prefer X-Real-IP (set by the proxy hop),
-    else the *rightmost* X-Forwarded-For entry (proxy-appended client). The
-    leftmost XFF value is attacker-controlled and must not key the bucket.
+    TRUST_PROXY_IPS. When trusted, use only the *rightmost*
+    X-Forwarded-For entry (proxy-appended client). Do **not** trust
+    X-Real-IP: many reverse proxies forward a client-supplied value
+    unchanged, which would let attackers mint new rate-limit buckets.
+    Leftmost XFF is likewise attacker-controlled.
     """
     peer = request.client.host if request.client else None
     if peer and _TRUST_PROXY_IPS and peer in _TRUST_PROXY_IPS:
-        real_ip = (request.headers.get("x-real-ip") or "").strip()
-        if real_ip:
-            return real_ip
         forwarded = request.headers.get("x-forwarded-for", "")
         if forwarded:
             parts = [p.strip() for p in forwarded.split(",") if p.strip()]
             if parts:
                 return parts[-1]
+        # No usable XFF from the trusted hop → fall back to the peer itself.
+        # Intentionally ignore X-Real-IP (often client-controlled).
     return peer or "unknown"
 
 
