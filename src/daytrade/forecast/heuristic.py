@@ -7,6 +7,7 @@ confidence. Always tagged HEURISTIC (or STUB when history is too thin).
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -18,6 +19,9 @@ logger = logging.getLogger("daytrade.forecast.heuristic")
 
 DISCLAIMER = "估计值，非投资建议；可能错误。"
 HORIZON_LABEL = "未来约 1 小时（约 12 根 5 分钟 K 线）"
+# Scale 5m ATR → ~1h band under sqrt-time (12 five-minute bars).
+_BARS_PER_HOUR = 12
+_ATR_1H_SCALE = math.sqrt(_BARS_PER_HOUR)
 
 
 @dataclass
@@ -62,8 +66,15 @@ def _atr(df: pd.DataFrame, length: int = 14) -> float:
     return val if np.isfinite(val) and val > 0 else 0.0
 
 
-def _clip(x: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, x))
+def _clip(x: float, lo: float, hi: float) -> float | None:
+    """NaN-safe clip. Returns None when x is non-finite so callers fail soft."""
+    try:
+        xf = float(x)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(xf):
+        return None
+    return max(lo, min(hi, xf))
 
 
 def _softmax3(up: float, down: float, neu: float) -> tuple[float, float, float]:
@@ -74,6 +85,73 @@ def _softmax3(up: float, down: float, neu: float) -> tuple[float, float, float]:
     return float(p[0]), float(p[1]), float(p[2])
 
 
+def _same_session_return(close: pd.Series, lookback_bars: int = 12) -> float | None:
+    """Return over up to `lookback_bars` within the same calendar session only.
+
+    If the bar `lookback_bars` ago is a different ET date (overnight / weekend
+    gap), use the first bar of the current session instead — never score the gap
+    as a one-hour move. Returns None if inputs are non-finite.
+    """
+    if close is None or len(close) < 2:
+        return None
+    last = close.iloc[-1]
+    if not np.isfinite(last) or float(last) == 0.0:
+        return None
+    last_ts = close.index[-1]
+    last_day = last_ts.date() if hasattr(last_ts, "date") else None
+
+    # Prefer exact lookback when same session; else first bar of today.
+    target_idx = max(0, len(close) - 1 - lookback_bars)
+    if last_day is not None:
+        day_mask = np.array(
+            [hasattr(t, "date") and t.date() == last_day for t in close.index],
+            dtype=bool,
+        )
+        if day_mask.any():
+            session_start = int(np.argmax(day_mask))  # first True
+            if target_idx < session_start:
+                target_idx = session_start
+            if target_idx >= len(close) - 1:
+                return 0.0
+
+    base = close.iloc[target_idx]
+    if not np.isfinite(base) or float(base) == 0.0:
+        return None
+    ret = float(last) / float(base) - 1.0
+    return ret if math.isfinite(ret) else None
+
+
+def _no_forecast(
+    bundle: BarsBundle,
+    *,
+    as_of_iso: str,
+    as_of_et: str,
+    error: str,
+    error_code: str,
+) -> DirectionPrediction:
+    return DirectionPrediction(
+        symbol=bundle.symbol or "",
+        ok=False,
+        price=0.0,
+        as_of=as_of_iso,
+        as_of_et=as_of_et,
+        horizon=HORIZON_LABEL,
+        prob_up=0.0,
+        prob_down=0.0,
+        prob_neutral=0.0,
+        p10=0.0,
+        p50=0.0,
+        p90=0.0,
+        status="NO_FORECAST",
+        source_badge="无预测",
+        data_source=bundle.data_source,
+        basis="",
+        disclaimer=DISCLAIMER,
+        error=error,
+        error_code=error_code,
+    )
+
+
 def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
     """Build a direction prediction from bars. Fail soft — never invent edge."""
     as_of = bundle.as_of
@@ -81,29 +159,25 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
     as_of_et = as_of.strftime("%Y-%m-%d %H:%M:%S ET")
 
     if not bundle.ok:
-        return DirectionPrediction(
-            symbol=bundle.symbol or "",
-            ok=False,
-            price=0.0,
-            as_of=as_of_iso,
+        code = bundle.error_code or "NO_DATA"
+        return _no_forecast(
+            bundle,
+            as_of_iso=as_of_iso,
             as_of_et=as_of_et,
-            horizon=HORIZON_LABEL,
-            prob_up=0.0,
-            prob_down=0.0,
-            prob_neutral=0.0,
-            p10=0.0,
-            p50=0.0,
-            p90=0.0,
-            status="NO_FORECAST",
-            source_badge="无预测",
-            data_source=bundle.data_source,
-            basis="",
-            disclaimer=DISCLAIMER,
             error=bundle.error or "无行情数据",
-            error_code="NO_DATA",
+            error_code=code,
         )
 
     price = float(bundle.last_price)
+    if not math.isfinite(price) or price <= 0:
+        return _no_forecast(
+            bundle,
+            as_of_iso=as_of_iso,
+            as_of_et=as_of_et,
+            error="现价无效",
+            error_code="NO_DATA",
+        )
+
     df_5m = bundle.df_5m
     df_1d = bundle.df_1d
     thin = (df_5m is None or len(df_5m) < 20) and (df_1d is None or len(df_1d) < 30)
@@ -112,9 +186,11 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
         # Explicit STUB — flat-ish probs, wide band from coarse ATR guess.
         stub_df = df_5m if df_5m is not None and len(df_5m) >= 5 else df_1d
         stub_n = len(stub_df) if stub_df is not None else 0
-        atr = _atr(stub_df, length=min(14, max(2, stub_n - 1))) if stub_n >= 3 else 0.0
-        if atr <= 0:
-            atr = price * 0.008
+        atr_5m = _atr(stub_df, length=min(14, max(2, stub_n - 1))) if stub_n >= 3 else 0.0
+        if atr_5m <= 0:
+            atr_5m = price * 0.008
+        # Even stub bands are labeled for ~1h.
+        atr_1h = atr_5m * _ATR_1H_SCALE
         logger.warning("[STUB] thin history for %s — neutral stub band", bundle.symbol)
         return DirectionPrediction(
             symbol=bundle.symbol,
@@ -126,9 +202,9 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
             prob_up=0.34,
             prob_down=0.34,
             prob_neutral=0.32,
-            p10=round(price - 1.2 * atr, 4),
+            p10=round(price - 1.2 * atr_1h, 4),
             p50=round(price, 4),
-            p90=round(price + 1.2 * atr, 4),
+            p90=round(price + 1.2 * atr_1h, 4),
             status="STUB",
             source_badge="STUB",
             data_source=bundle.data_source,
@@ -139,38 +215,89 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
     # --- Heuristic features (modest signal strength) ---
     score = 0.0
     parts: list[str] = []
+    atr_5m = 0.0
 
     if df_5m is not None and len(df_5m) >= 24:
         close5 = df_5m["close"]
-        ret_1h = float(close5.iloc[-1] / close5.iloc[-13] - 1.0) if len(close5) >= 13 else 0.0
+        ret_1h = _same_session_return(close5, lookback_bars=12)
         ema_fast = close5.ewm(span=8, adjust=False).mean()
         ema_slow = close5.ewm(span=21, adjust=False).mean()
-        ema_gap = float((ema_fast.iloc[-1] - ema_slow.iloc[-1]) / close5.iloc[-1])
-        mom = _clip(ret_1h / 0.008, -1.5, 1.5)  # ~0.8% move → unit
-        trend = _clip(ema_gap / 0.004, -1.5, 1.5)
+        last_close = float(close5.iloc[-1])
+        if not math.isfinite(last_close) or last_close == 0.0:
+            return _no_forecast(
+                bundle,
+                as_of_iso=as_of_iso,
+                as_of_et=as_of_et,
+                error="K 线收盘价无效",
+                error_code="NO_DATA",
+            )
+        ema_gap_raw = (float(ema_fast.iloc[-1]) - float(ema_slow.iloc[-1])) / last_close
+        mom = _clip((ret_1h if ret_1h is not None else 0.0) / 0.008, -1.5, 1.5)
+        trend = _clip(ema_gap_raw / 0.004, -1.5, 1.5)
+        if mom is None or trend is None:
+            logger.warning("[NO_FORECAST] non-finite 5m features for %s", bundle.symbol)
+            return _no_forecast(
+                bundle,
+                as_of_iso=as_of_iso,
+                as_of_et=as_of_et,
+                error="行情特征含缺失值，无法估计",
+                error_code="NO_DATA",
+            )
         score += 0.55 * mom + 0.45 * trend
         parts.append("5m 动量与均线")
-        atr = _atr(df_5m, 14)
-    else:
-        atr = 0.0
+        atr_5m = _atr(df_5m, 14)
 
     if df_1d is not None and len(df_1d) >= 55:
         close_d = df_1d["close"]
+        last_d = float(close_d.iloc[-1])
+        if not math.isfinite(last_d) or last_d == 0.0:
+            return _no_forecast(
+                bundle,
+                as_of_iso=as_of_iso,
+                as_of_et=as_of_et,
+                error="日线收盘价无效",
+                error_code="NO_DATA",
+            )
         ema20 = close_d.ewm(span=20, adjust=False).mean()
         ema50 = close_d.ewm(span=50, adjust=False).mean()
-        daily_gap = float((ema20.iloc[-1] - ema50.iloc[-1]) / close_d.iloc[-1])
-        daily_ret = float(close_d.iloc[-1] / close_d.iloc[-6] - 1.0) if len(close_d) >= 6 else 0.0
-        score += 0.35 * _clip(daily_gap / 0.02, -1.2, 1.2)
-        score += 0.25 * _clip(daily_ret / 0.03, -1.2, 1.2)
+        daily_gap_raw = (float(ema20.iloc[-1]) - float(ema50.iloc[-1])) / last_d
+        daily_ret_raw = (
+            float(close_d.iloc[-1]) / float(close_d.iloc[-6]) - 1.0 if len(close_d) >= 6 else 0.0
+        )
+        daily_gap = _clip(daily_gap_raw / 0.02, -1.2, 1.2)
+        daily_ret = _clip(daily_ret_raw / 0.03, -1.2, 1.2)
+        if daily_gap is None or daily_ret is None:
+            logger.warning("[NO_FORECAST] non-finite daily features for %s", bundle.symbol)
+            return _no_forecast(
+                bundle,
+                as_of_iso=as_of_iso,
+                as_of_et=as_of_et,
+                error="行情特征含缺失值，无法估计",
+                error_code="NO_DATA",
+            )
+        score += 0.35 * daily_gap
+        score += 0.25 * daily_ret
         parts.append("日线趋势")
-        if atr <= 0:
-            atr = _atr(df_1d, 14) / 8.0  # rough 5m scale from daily
+        if atr_5m <= 0:
+            # Daily ATR → rough 5m scale, then we still apply 1h sqrt scale below.
+            atr_5m = _atr(df_1d, 14) / 8.0
 
-    if atr <= 0:
-        atr = price * 0.006
+    if atr_5m <= 0:
+        atr_5m = price * 0.006
+
+    atr_1h = atr_5m * _ATR_1H_SCALE
 
     # Soft logits → probs. Cap extremity so we never look "sure".
-    score = _clip(score, -1.8, 1.8)
+    score_c = _clip(score, -1.8, 1.8)
+    if score_c is None:
+        return _no_forecast(
+            bundle,
+            as_of_iso=as_of_iso,
+            as_of_et=as_of_et,
+            error="行情特征含缺失值，无法估计",
+            error_code="NO_DATA",
+        )
+    score = score_c
     up_logit = 0.55 * score
     down_logit = -0.55 * score
     neu_logit = 0.35 - 0.25 * abs(score)
@@ -190,11 +317,11 @@ def estimate_direction(bundle: BarsBundle) -> DirectionPrediction:
     total = prob_up + prob_down + prob_neutral
     prob_up, prob_down, prob_neutral = prob_up / total, prob_down / total, prob_neutral / total
 
-    # Price band: ~1h horizon using ATR; skew p50 slightly with score.
-    skew = 0.35 * score * atr
-    p10 = price - 1.6 * atr + min(0.0, skew)
+    # Price band: ~1h horizon = 5m ATR * sqrt(12); skew p50 slightly with score.
+    skew = 0.35 * score * atr_1h
+    p10 = price - 1.6 * atr_1h + min(0.0, skew)
     p50 = price + skew
-    p90 = price + 1.6 * atr + max(0.0, skew)
+    p90 = price + 1.6 * atr_1h + max(0.0, skew)
 
     basis = "基于近期动量与波动（" + "、".join(parts) + "）" if parts else "基于近期动量与波动"
     logger.info(

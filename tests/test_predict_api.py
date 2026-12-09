@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from daytrade.data.bars import BarsBundle, clear_bars_cache, normalize_symbol
-from daytrade.forecast.heuristic import estimate_direction
+from daytrade.forecast.heuristic import _clip, _same_session_return, estimate_direction
 
 
 ET = ZoneInfo("America/New_York")
@@ -26,6 +26,25 @@ def _ohlcv(n: int = 80, start: float = 100.0, step: float = 0.1) -> pd.DataFrame
     vol = pd.Series([1_000_000] * n, index=idx)
     return pd.DataFrame(
         {"open": open_, "high": high, "low": low, "close": close, "volume": vol}
+    )
+
+
+def _ohlcv_two_sessions() -> pd.DataFrame:
+    """Previous RTH close then next-day open — overnight gap for lookback tests."""
+    day1 = pd.date_range("2026-01-02 15:00", periods=6, freq="5min", tz=ET)
+    day2 = pd.date_range("2026-01-05 09:30", periods=6, freq="5min", tz=ET)
+    idx = day1.union(day2)
+    # Day1 ~100, day2 opens at 110 (gap) then drifts
+    closes = [100.0] * 6 + [110.0, 110.2, 110.4, 110.6, 110.8, 111.0]
+    close = pd.Series(closes, index=idx)
+    return pd.DataFrame(
+        {
+            "open": close.shift(1).fillna(100.0),
+            "high": close + 0.2,
+            "low": close - 0.2,
+            "close": close,
+            "volume": [1_000_000] * len(idx),
+        }
     )
 
 
@@ -85,11 +104,66 @@ def test_missing_data_no_forecast():
         as_of=datetime.now(ET),
         last_price=0.0,
         error="找不到该代码或暂无行情数据",
+        error_code="NO_DATA",
     )
     pred = estimate_direction(bundle)
     assert pred.ok is False
     assert pred.status == "NO_FORECAST"
     assert pred.error_code == "NO_DATA"
+
+
+def test_clip_nan_is_none_not_bullish():
+    assert _clip(float("nan"), -1.5, 1.5) is None
+    assert _clip(float("inf"), -1.5, 1.5) is None
+    assert _clip(0.5, -1.5, 1.5) == 0.5
+
+
+def test_nan_bars_fail_soft_not_heuristic_bull():
+    df_5m = _ohlcv(40, start=100.0, step=0.1)
+    df_5m.loc[df_5m.index[-1], "close"] = float("nan")
+    df_1d = _ohlcv(60, start=90.0, step=0.3)
+    bundle = BarsBundle(
+        symbol="NANX",
+        df_1d=df_1d,
+        df_5m=df_5m,
+        data_source="fixture",
+        as_of=datetime.now(ET),
+        last_price=100.0,
+    )
+    pred = estimate_direction(bundle)
+    assert pred.ok is False
+    assert pred.status == "NO_FORECAST"
+    assert pred.error_code == "NO_DATA"
+    assert pred.prob_up == 0.0
+
+
+def test_same_session_return_ignores_overnight_gap():
+    df = _ohlcv_two_sessions()
+    ret = _same_session_return(df["close"], lookback_bars=12)
+    assert ret is not None
+    # Anchored at day2 open 110 → last 111, not day1 100.
+    assert ret == pytest.approx(111.0 / 110.0 - 1.0, abs=1e-9)
+    # Must not look like the +11% gap as a 1h move.
+    assert abs(ret) < 0.05
+
+
+def test_hourly_band_scales_5m_atr():
+    df_5m = _ohlcv(80, start=100.0, step=0.0)
+    # Force a known ATR-ish range via high/low width already 0.4
+    df_1d = _ohlcv(60, start=100.0, step=0.0)
+    bundle = BarsBundle(
+        symbol="BAND",
+        df_1d=df_1d,
+        df_5m=df_5m,
+        data_source="fixture",
+        as_of=df_5m.index[-1].to_pydatetime(),
+        last_price=100.0,
+    )
+    pred = estimate_direction(bundle)
+    assert pred.ok is True
+    # Half-width should reflect sqrt(12) scaling vs raw 5m ATR (~0.4 TR).
+    half = (pred.p90 - pred.p10) / 2.0
+    assert half > 1.0  # much wider than a single 5m bar range
 
 
 @pytest.fixture()
@@ -116,6 +190,18 @@ def client(monkeypatch):
                 as_of=datetime.now(ET),
                 last_price=0.0,
                 error="找不到该代码或暂无行情数据",
+                error_code="NO_DATA",
+            )
+        if symbol == "DOWN":
+            return BarsBundle(
+                symbol=symbol,
+                df_1d=pd.DataFrame(columns=["open", "high", "low", "close", "volume"]),
+                df_5m=pd.DataFrame(columns=["open", "high", "low", "close", "volume"]),
+                data_source="yfinance",
+                as_of=datetime.now(ET),
+                last_price=0.0,
+                error="行情拉取失败：upstream timeout",
+                error_code="PROVIDER_ERROR",
             )
         return BarsBundle(
             symbol=symbol,
@@ -157,6 +243,16 @@ def test_api_predict_not_found(client):
     assert res.status_code == 404
     body = res.json()
     assert body["ok"] is False
+    assert body["status"] == "NO_FORECAST"
+    assert body["error_code"] == "NO_DATA"
+
+
+def test_api_predict_provider_error_is_502(client):
+    res = client.get("/api/predict", params={"symbol": "DOWN"})
+    assert res.status_code == 502
+    body = res.json()
+    assert body["ok"] is False
+    assert body["error_code"] == "PROVIDER_ERROR"
     assert body["status"] == "NO_FORECAST"
 
 
@@ -209,3 +305,52 @@ def test_predict_hits_hard_cap_evicts(monkeypatch):
     app_mod._prune_predict_hits(now)
     assert len(app_mod._predict_hits) == 2
     assert "a" not in app_mod._predict_hits  # oldest activity evicted
+
+
+def test_trusted_proxy_uses_rightmost_xff_not_leftmost(client, monkeypatch):
+    """When peer is trusted, rate-limit on proxy-appended (rightmost) client IP."""
+    import daytrade.app as app_mod
+
+    monkeypatch.setattr(app_mod, "PREDICT_RATE_LIMIT", 2)
+    monkeypatch.setattr(app_mod, "_TRUST_PROXY_IPS", {"testclient"})
+    app_mod._predict_hits.clear()
+
+    # Attacker rotates leftmost; proxy always appends real 198.51.100.10
+    for i in range(3):
+        res = client.get(
+            "/api/predict",
+            params={"symbol": "AAPL"},
+            headers={"X-Forwarded-For": f"203.0.113.{i}, 198.51.100.10"},
+        )
+        if i < 2:
+            assert res.status_code == 200
+        else:
+            assert res.status_code == 429
+
+    assert list(app_mod._predict_hits.keys()) == ["198.51.100.10"]
+    assert "203.0.113.0" not in app_mod._predict_hits
+    assert "203.0.113.1" not in app_mod._predict_hits
+
+
+def test_trusted_proxy_prefers_x_real_ip(client, monkeypatch):
+    import daytrade.app as app_mod
+
+    monkeypatch.setattr(app_mod, "PREDICT_RATE_LIMIT", 2)
+    monkeypatch.setattr(app_mod, "_TRUST_PROXY_IPS", {"testclient"})
+    app_mod._predict_hits.clear()
+
+    for i in range(3):
+        res = client.get(
+            "/api/predict",
+            params={"symbol": "AAPL"},
+            headers={
+                "X-Forwarded-For": f"203.0.113.{i}, 198.51.100.99",
+                "X-Real-IP": "203.0.113.50",
+            },
+        )
+        if i < 2:
+            assert res.status_code == 200
+        else:
+            assert res.status_code == 429
+
+    assert list(app_mod._predict_hits.keys()) == ["203.0.113.50"]

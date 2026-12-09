@@ -35,6 +35,8 @@ class BarsBundle:
     as_of: datetime
     last_price: float
     error: str | None = None
+    # NO_DATA = unknown / empty ticker; PROVIDER_ERROR = upstream outage/exception
+    error_code: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -96,6 +98,7 @@ def _from_alpaca(symbol: str, api_key: str, api_secret: str) -> BarsBundle:
             as_of=datetime.now(ET_TZ),
             last_price=0.0,
             error="Alpaca 未返回该代码的行情",
+            error_code="NO_DATA",
         )
     last = float(df_5m["close"].iloc[-1]) if not df_5m.empty else float(df_1d["close"].iloc[-1])
     as_of = df_5m.index[-1].to_pydatetime() if not df_5m.empty else df_1d.index[-1].to_pydatetime()
@@ -150,6 +153,7 @@ def _from_yfinance(symbol: str) -> BarsBundle:
             as_of=datetime.now(ET_TZ),
             last_price=0.0,
             error="找不到该代码或暂无行情数据",
+            error_code="NO_DATA",
         )
     last = float(df_5m["close"].iloc[-1]) if not df_5m.empty else float(df_1d["close"].iloc[-1])
     as_of = df_5m.index[-1].to_pydatetime() if not df_5m.empty else df_1d.index[-1].to_pydatetime()
@@ -182,6 +186,7 @@ def fetch_symbol_bars(
             as_of=datetime.now(ET_TZ),
             last_price=0.0,
             error="无效的股票代码",
+            error_code="INVALID_SYMBOL",
         )
 
     if use_cache:
@@ -216,6 +221,7 @@ def fetch_symbol_bars(
             as_of=datetime.now(ET_TZ),
             last_price=0.0,
             error=f"行情拉取失败：{exc}",
+            error_code="PROVIDER_ERROR",
         )
 
     if bundle.ok and use_cache:

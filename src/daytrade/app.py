@@ -520,20 +520,21 @@ def analyze_hk_symbol(symbol: str) -> dict:
 def _client_ip(request: Request) -> str:
     """Rate-limit identity: socket peer by default.
 
-    X-Forwarded-For / X-Real-IP are ignored unless the direct peer is listed in
-    TRUST_PROXY_IPS (comma-separated). Untrusted clients cannot rotate those
-    headers to bypass PREDICT_RATE_LIMIT_PER_MIN.
+    Forwarding headers are ignored unless the direct peer is listed in
+    TRUST_PROXY_IPS. When trusted, prefer X-Real-IP (set by the proxy hop),
+    else the *rightmost* X-Forwarded-For entry (proxy-appended client). The
+    leftmost XFF value is attacker-controlled and must not key the bucket.
     """
     peer = request.client.host if request.client else None
     if peer and _TRUST_PROXY_IPS and peer in _TRUST_PROXY_IPS:
-        forwarded = request.headers.get("x-forwarded-for", "")
-        if forwarded:
-            first = forwarded.split(",")[0].strip()
-            if first:
-                return first
         real_ip = (request.headers.get("x-real-ip") or "").strip()
         if real_ip:
             return real_ip
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
     return peer or "unknown"
 
 
@@ -623,7 +624,14 @@ async def api_predict(request: Request, symbol: str = "", horizon: str = "1h"):
     )
     prediction = estimate_direction(bundle)
     payload = prediction.as_dict()
-    status = 200 if prediction.ok else (404 if prediction.error_code == "NO_DATA" else 502)
+    if prediction.ok:
+        status = 200
+    elif prediction.error_code == "PROVIDER_ERROR":
+        status = 502
+    elif prediction.error_code in {"NO_DATA", "INVALID_SYMBOL"}:
+        status = 404 if prediction.error_code == "NO_DATA" else 400
+    else:
+        status = 502
     return JSONResponse(payload, status_code=status)
 
 
