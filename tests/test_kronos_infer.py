@@ -132,6 +132,20 @@ def test_infer_mocked_kronos_passes_series_timestamps(monkeypatch):
     assert isinstance(fake.last_x_timestamp, pd.Series)
 
 
+def test_kronos_pool_workers_are_daemon(monkeypatch):
+    """Daemon workers: timed-out forwards must not block interpreter exit."""
+    monkeypatch.setenv("KRONOS_ENABLED", "true")
+    monkeypatch.setenv("KRONOS_SAMPLE_COUNT", "1")
+    fake = _FakePredictor(drift=0.3)
+    monkeypatch.setattr(kronos_infer, "get_or_load_predictor", lambda **kw: fake)
+    out = kronos_infer.infer_direction_probs(_ohlcv())
+    assert out["status"] == "KRONOS"
+    pool = kronos_infer._pool
+    assert pool is not None
+    assert len(pool._threads) >= 1
+    assert all(t.daemon for t in pool._threads)
+
+
 def test_infer_timeout_returns_promptly_not_after_worker(monkeypatch):
     """Timeout must not block on ThreadPoolExecutor shutdown(wait=True)."""
     monkeypatch.setenv("KRONOS_ENABLED", "true")

@@ -352,9 +352,13 @@ async def run_internal_us_scanner():
 async def lifespan(app: FastAPI):
     t_news = asyncio.create_task(run_alpaca_news_stream(use_mock_ai=USE_MOCK_AI))
     t_scan = asyncio.create_task(run_internal_us_scanner())
-    yield
-    t_news.cancel()
-    t_scan.cancel()
+    try:
+        yield
+    finally:
+        t_news.cancel()
+        t_scan.cancel()
+        # wait=False: timed-out Kronos forwards must not block process exit.
+        kronos_infer.shutdown_kronos_runtime(wait=False)
 
 
 app = FastAPI(

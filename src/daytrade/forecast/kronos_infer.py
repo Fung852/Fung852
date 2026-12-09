@@ -12,7 +12,10 @@ import math
 import os
 import sys
 import threading
+import atexit
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from concurrent.futures.thread import _threads_queues, _worker
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -73,6 +76,41 @@ _load_error: str | None = None
 _runtime_lock = threading.Lock()
 _job_slots: threading.Semaphore | None = None
 _pool: ThreadPoolExecutor | None = None
+
+
+class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
+    """ThreadPoolExecutor with daemon workers.
+
+    Stdlib pool threads are non-daemon and are joined at interpreter shutdown,
+    so a Kronos forward that overran `KRONOS_TIMEOUT_SEC` would block process
+    exit / restarts. Daemon workers let the process leave; overrun jobs are
+    abandoned on kill / hard exit (see README).
+    """
+
+    def _adjust_thread_count(self) -> None:  # noqa: PLR0915 — mirror stdlib
+        if self._idle_semaphore.acquire(timeout=0):
+            return
+
+        def weakref_cb(_, q=self._work_queue):
+            q.put(None)
+
+        num_threads = len(self._threads)
+        if num_threads < self._max_workers:
+            thread_name = "%s_%d" % (self._thread_name_prefix or self, num_threads)
+            t = threading.Thread(
+                name=thread_name,
+                target=_worker,
+                args=(
+                    weakref.ref(self, weakref_cb),
+                    self._work_queue,
+                    self._initializer,
+                    self._initargs,
+                ),
+                daemon=True,
+            )
+            t.start()
+            self._threads.add(t)
+            _threads_queues[t] = self._work_queue
 
 
 def kronos_enabled() -> bool:
@@ -191,30 +229,49 @@ def _import_kronos_classes():
             ) from exc
 
 
-def reset_kronos_predictor() -> None:
-    """Test helper: drop cached predictor / load error / job pool."""
-    global _predictor, _predictor_model_id, _load_error, _pool, _job_slots
-    with _predictor_lock:
-        _predictor = None
-        _predictor_model_id = None
-        _load_error = None
+def shutdown_kronos_runtime(*, wait: bool = False) -> None:
+    """Drop the Kronos pool without hanging on timed-out forwards.
+
+    Always prefer ``wait=False`` at app/interpreter exit so overrun jobs cannot
+    block restarts. Those jobs are abandoned when the process is killed.
+    """
+    global _pool, _job_slots
     with _runtime_lock:
         if _pool is not None:
-            _pool.shutdown(wait=False, cancel_futures=False)
+            try:
+                _pool.shutdown(wait=wait, cancel_futures=False)
+            except TypeError:
+                # Python <3.9 has no cancel_futures
+                _pool.shutdown(wait=wait)
             _pool = None
         _job_slots = None
 
 
+def reset_kronos_predictor() -> None:
+    """Test helper: drop cached predictor / load error / job pool."""
+    global _predictor, _predictor_model_id, _load_error
+    with _predictor_lock:
+        _predictor = None
+        _predictor_model_id = None
+        _load_error = None
+    shutdown_kronos_runtime(wait=False)
+
+
 def _ensure_runtime() -> tuple[threading.Semaphore, ThreadPoolExecutor]:
-    """Lazy singleton pool + job slots (bounded concurrency)."""
+    """Lazy singleton daemon pool + job slots (bounded concurrency)."""
     global _pool, _job_slots
     with _runtime_lock:
         n = kronos_max_concurrent()
         if _pool is None or _job_slots is None:
             _job_slots = threading.Semaphore(n)
-            _pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="kronos")
+            _pool = _DaemonThreadPoolExecutor(
+                max_workers=n, thread_name_prefix="kronos"
+            )
         assert _job_slots is not None and _pool is not None
         return _job_slots, _pool
+
+
+atexit.register(lambda: shutdown_kronos_runtime(wait=False))
 
 
 def _load_predictor_unlocked():
