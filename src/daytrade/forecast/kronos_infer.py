@@ -12,7 +12,6 @@ import math
 import os
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -51,6 +50,8 @@ class KronosInferResult:
 
 
 _predictor_lock = threading.Lock()
+# Serialize model forwards (load lock alone is not enough under concurrent /api/predict).
+_infer_lock = threading.Lock()
 _predictor: Any = None
 _predictor_model_id: str | None = None
 _load_error: str | None = None
@@ -254,10 +255,13 @@ def _prepare_ohlcv(ohlcv: Any) -> pd.DataFrame:
     return df
 
 
-def _future_index(last_ts: pd.Timestamp, pred_len: int, freq: str = "5min") -> pd.DatetimeIndex:
-    # Business-agnostic forward stamps — Kronos only needs calendar fields.
+def _future_timestamps(
+    last_ts: pd.Timestamp, pred_len: int, freq: str = "5min"
+) -> pd.Series:
+    """Future bar stamps as a Series so Kronos `calc_time_stamps` can use `.dt`."""
     start = last_ts + pd.Timedelta(freq)
-    return pd.date_range(start=start, periods=pred_len, freq=freq)
+    idx = pd.date_range(start=start, periods=pred_len, freq=freq)
+    return pd.Series(idx)
 
 
 def _probs_from_closes(
@@ -285,102 +289,109 @@ def _probs_from_closes(
 
 
 def _infer_sync(ohlcv: Any, horizon_bars: int) -> KronosInferResult:
-    predictor = get_or_load_predictor()
-    if predictor is None:
-        return _no_forecast(
-            detail="Kronos model unavailable",
-            error=_load_error or "predictor_not_loaded",
+    """Run one Kronos forecast. Caller must already own timeout/threading policy.
+
+    `_infer_lock` serializes forwards on the shared predictor so concurrent
+    `/api/predict` requests cannot interleave torch state.
+    """
+    with _infer_lock:
+        predictor = get_or_load_predictor()
+        if predictor is None:
+            return _no_forecast(
+                detail="Kronos model unavailable",
+                error=_load_error or "predictor_not_loaded",
+            )
+
+        df = _prepare_ohlcv(ohlcv)
+        lookback = min(
+            kronos_lookback(), len(df), int(getattr(predictor, "max_context", 512))
+        )
+        x_df = df.iloc[-lookback:].copy()
+        # Kronos `calc_time_stamps` requires Series (.dt), not DatetimeIndex.
+        x_timestamp = pd.Series(pd.DatetimeIndex(x_df.index))
+        pred_len = max(1, int(horizon_bars))
+        y_timestamp = _future_timestamps(x_df.index[-1], pred_len)
+        spot = float(x_df["close"].iloc[-1])
+        bar_range = float((x_df["high"] - x_df["low"]).tail(20).mean())
+        neutral_frac = max(
+            0.0008, min(0.006, (0.25 * bar_range / spot) if spot else 0.0015)
         )
 
-    df = _prepare_ohlcv(ohlcv)
-    lookback = min(kronos_lookback(), len(df), int(getattr(predictor, "max_context", 512)))
-    x_df = df.iloc[-lookback:].copy()
-    x_timestamp = pd.Series(x_df.index)
-    pred_len = max(1, int(horizon_bars))
-    y_timestamp = _future_index(x_df.index[-1], pred_len)
-    spot = float(x_df["close"].iloc[-1])
-    # Neutral band ~ 0.2 * typical bar range / spot, floored.
-    bar_range = float((x_df["high"] - x_df["low"]).tail(20).mean())
-    neutral_frac = max(0.0008, min(0.006, (0.25 * bar_range / spot) if spot else 0.0015))
+        n_samples = kronos_sample_count()
+        final_closes: list[float] = []
+        path_closes: list[np.ndarray] = []
+        for _ in range(n_samples):
+            pred_df = predictor.predict(
+                df=x_df,
+                x_timestamp=x_timestamp,
+                y_timestamp=y_timestamp,
+                pred_len=pred_len,
+                T=float(os.getenv("KRONOS_TEMPERATURE", "1.0")),
+                top_p=float(os.getenv("KRONOS_TOP_P", "0.9")),
+                sample_count=1,
+                verbose=False,
+            )
+            closes = pred_df["close"].astype(float).values
+            path_closes.append(closes)
+            final_closes.append(float(closes[-1]))
 
-    n_samples = kronos_sample_count()
-    final_closes: list[float] = []
-    path_closes: list[np.ndarray] = []
-    for _ in range(n_samples):
-        pred_df = predictor.predict(
-            df=x_df,
-            x_timestamp=x_timestamp,
-            y_timestamp=y_timestamp,
-            pred_len=pred_len,
-            T=float(os.getenv("KRONOS_TEMPERATURE", "1.0")),
-            top_p=float(os.getenv("KRONOS_TOP_P", "0.9")),
-            sample_count=1,
-            verbose=False,
+        stacked = np.vstack(path_closes)  # (samples, pred_len)
+        term = np.array(final_closes, dtype=float)
+        p10_t, p50_t, p90_t = (float(x) for x in np.percentile(term, [10, 50, 90]))
+        path_p10 = float(np.percentile(stacked, 10))
+        path_p90 = float(np.percentile(stacked, 90))
+        p10 = min(p10_t, path_p10)
+        p90 = max(p90_t, path_p90)
+        p50 = p50_t
+        p10 = max(0.0, p10)
+        p50 = max(p10, p50)
+        p90 = max(p50, p90)
+
+        prob_up, prob_down, prob_neutral = _probs_from_closes(
+            final_closes, spot, neutral_frac=neutral_frac
         )
-        closes = pred_df["close"].astype(float).values
-        path_closes.append(closes)
-        final_closes.append(float(closes[-1]))
+        cap = float(os.getenv("KRONOS_PROB_CAP", "0.85"))
+        if prob_up > cap:
+            excess = prob_up - cap
+            prob_up = cap
+            prob_neutral += excess * 0.6
+            prob_down += excess * 0.4
+        if prob_down > cap:
+            excess = prob_down - cap
+            prob_down = cap
+            prob_neutral += excess * 0.6
+            prob_up += excess * 0.4
+        total = prob_up + prob_down + prob_neutral
+        if total <= 0:
+            return _no_forecast(detail="Kronos produced empty probability mass")
+        prob_up, prob_down, prob_neutral = (
+            prob_up / total,
+            prob_down / total,
+            prob_neutral / total,
+        )
 
-    stacked = np.vstack(path_closes)  # (samples, pred_len)
-    # Percentiles on terminal close; also widen with path p10/p90 extremes.
-    term = np.array(final_closes, dtype=float)
-    p10_t, p50_t, p90_t = (float(x) for x in np.percentile(term, [10, 50, 90]))
-    path_p10 = float(np.percentile(stacked, 10))
-    path_p90 = float(np.percentile(stacked, 90))
-    p10 = min(p10_t, path_p10)
-    p90 = max(p90_t, path_p90)
-    p50 = p50_t
-    # Keep ordered + non-negative floor for equities.
-    p10 = max(0.0, p10)
-    p50 = max(p10, p50)
-    p90 = max(p50, p90)
-
-    prob_up, prob_down, prob_neutral = _probs_from_closes(
-        final_closes, spot, neutral_frac=neutral_frac
-    )
-    # Soft ceiling — Kronos still shouldn't look omniscient on a tiny sample.
-    cap = float(os.getenv("KRONOS_PROB_CAP", "0.85"))
-    if prob_up > cap:
-        excess = prob_up - cap
-        prob_up = cap
-        prob_neutral += excess * 0.6
-        prob_down += excess * 0.4
-    if prob_down > cap:
-        excess = prob_down - cap
-        prob_down = cap
-        prob_neutral += excess * 0.6
-        prob_up += excess * 0.4
-    total = prob_up + prob_down + prob_neutral
-    if total <= 0:
-        return _no_forecast(detail="Kronos produced empty probability mass")
-    prob_up, prob_down, prob_neutral = (
-        prob_up / total,
-        prob_down / total,
-        prob_neutral / total,
-    )
-
-    logger.info(
-        "[KRONOS] model=%s horizon=%s samples=%s up=%.2f down=%.2f p50=%.4f",
-        kronos_model_id(),
-        pred_len,
-        n_samples,
-        prob_up,
-        prob_down,
-        p50,
-    )
-    return KronosInferResult(
-        status="KRONOS",
-        source="kronos",
-        p10=round(p10, 4),
-        p50=round(p50, 4),
-        p90=round(p90, 4),
-        prob_up=round(prob_up, 3),
-        prob_down=round(prob_down, 3),
-        prob_neutral=round(prob_neutral, 3),
-        usable_as_live_gate=True,
-        model_id=kronos_model_id(),
-        detail=f"Kronos {kronos_model_id()} · {pred_len} bars · {n_samples} samples",
-    )
+        logger.info(
+            "[KRONOS] model=%s horizon=%s samples=%s up=%.2f down=%.2f p50=%.4f",
+            kronos_model_id(),
+            pred_len,
+            n_samples,
+            prob_up,
+            prob_down,
+            p50,
+        )
+        return KronosInferResult(
+            status="KRONOS",
+            source="kronos",
+            p10=round(p10, 4),
+            p50=round(p50, 4),
+            p90=round(p90, 4),
+            prob_up=round(prob_up, 3),
+            prob_down=round(prob_down, 3),
+            prob_neutral=round(prob_neutral, 3),
+            usable_as_live_gate=True,
+            model_id=kronos_model_id(),
+            detail=f"Kronos {kronos_model_id()} · {pred_len} bars · {n_samples} samples",
+        )
 
 
 def infer_direction_probs(ohlcv: Any, horizon_bars: int = 12) -> dict:
@@ -388,25 +399,40 @@ def infer_direction_probs(ohlcv: Any, horizon_bars: int = 12) -> dict:
 
     Returns a dict always. On disable / timeout / error → status=NO_FORECAST
     with zeroed probs (never fabricated edge).
+
+    Timeout returns promptly: a daemon worker is detached (no
+    ThreadPoolExecutor shutdown(wait=True) that would block until inference
+    finishes). The abandoned worker may still hold `_infer_lock` until done.
     """
     if not kronos_enabled():
         return _no_forecast(detail="KRONOS_ENABLED=false").as_dict()
 
     timeout = kronos_timeout_sec()
-    # Single worker — Kronos is heavy; don't pile up GPU/CPU jobs per request.
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kronos") as pool:
-        fut = pool.submit(_infer_sync, ohlcv, horizon_bars)
+    box: dict[str, Any] = {}
+
+    def _runner() -> None:
         try:
-            result = fut.result(timeout=timeout)
-        except FuturesTimeout:
-            logger.warning(
-                "[NO_FORECAST] Kronos inference timed out after %.1fs", timeout
-            )
-            return _no_forecast(
-                detail=f"forecast_timeout after {timeout:.1f}s",
-                error="forecast_timeout",
-            ).as_dict()
-        except Exception as exc:
-            logger.warning("[NO_FORECAST] Kronos inference error: %s", exc)
-            return _no_forecast(detail="Kronos inference error", error=str(exc)).as_dict()
+            box["result"] = _infer_sync(ohlcv, horizon_bars)
+        except Exception as exc:  # noqa: BLE001 — surface as NO_FORECAST
+            box["error"] = exc
+
+    thr = threading.Thread(target=_runner, name="kronos-infer", daemon=True)
+    thr.start()
+    thr.join(timeout=timeout)
+    if thr.is_alive():
+        logger.warning(
+            "[NO_FORECAST] Kronos inference timed out after %.1fs (worker detached)",
+            timeout,
+        )
+        return _no_forecast(
+            detail=f"forecast_timeout after {timeout:.1f}s",
+            error="forecast_timeout",
+        ).as_dict()
+    if "error" in box:
+        exc = box["error"]
+        logger.warning("[NO_FORECAST] Kronos inference error: %s", exc)
+        return _no_forecast(detail="Kronos inference error", error=str(exc)).as_dict()
+    result = box.get("result")
+    if result is None:
+        return _no_forecast(detail="Kronos returned no result", error="empty_result").as_dict()
     return result.as_dict()

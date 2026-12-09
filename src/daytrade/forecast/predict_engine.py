@@ -14,7 +14,6 @@ import logging
 from daytrade.data.bars import BarsBundle
 from daytrade.forecast.heuristic import (
     DISCLAIMER,
-    HORIZON_LABEL,
     DirectionPrediction,
     estimate_direction,
 )
@@ -22,24 +21,39 @@ from daytrade.forecast import kronos_infer
 
 logger = logging.getLogger("daytrade.forecast.predict_engine")
 
+# Kronos (and labels) assume 5-minute bars only — never feed daily into this grid.
+_MIN_5M_BARS = 32
+
 _HORIZON_BARS = {
     "1h": 12,
     "30m": 6,
     "2h": 24,
 }
 
+_HORIZON_LABELS = {
+    "1h": "未来约 1 小时（约 12 根 5 分钟 K 线）",
+    "30m": "未来约 30 分钟（约 6 根 5 分钟 K 线）",
+    "2h": "未来约 2 小时（约 24 根 5 分钟 K 线）",
+}
+
+
+def _horizon_key(horizon: str) -> str:
+    key = (horizon or "1h").strip().lower()
+    return key if key in _HORIZON_BARS else "1h"
+
 
 def _horizon_bars(horizon: str) -> int:
-    key = (horizon or "1h").strip().lower()
-    return _HORIZON_BARS.get(key, 12)
+    return _HORIZON_BARS[_horizon_key(horizon)]
+
+
+def _horizon_label(horizon: str) -> str:
+    return _HORIZON_LABELS[_horizon_key(horizon)]
 
 
 def _ohlcv_for_kronos(bundle: BarsBundle):
-    """Prefer 5m bars; fall back to daily if that is all we have."""
-    if bundle.df_5m is not None and len(bundle.df_5m) >= 32:
+    """5m bars only. Short/missing 5m → None (fail soft to heuristic; never daily)."""
+    if bundle.df_5m is not None and len(bundle.df_5m) >= _MIN_5M_BARS:
         return bundle.df_5m
-    if bundle.df_1d is not None and len(bundle.df_1d) >= 32:
-        return bundle.df_1d
     return None
 
 
@@ -49,6 +63,7 @@ def _from_kronos(
     *,
     as_of_iso: str,
     as_of_et: str,
+    horizon: str,
 ) -> DirectionPrediction:
     return DirectionPrediction(
         symbol=bundle.symbol,
@@ -56,7 +71,7 @@ def _from_kronos(
         price=round(float(bundle.last_price), 4),
         as_of=as_of_iso,
         as_of_et=as_of_et,
-        horizon=HORIZON_LABEL,
+        horizon=_horizon_label(horizon),
         prob_up=float(kr["prob_up"]),
         prob_down=float(kr["prob_down"]),
         prob_neutral=float(kr.get("prob_neutral") or 0.0),
@@ -85,15 +100,22 @@ def predict_direction(bundle: BarsBundle, *, horizon: str = "1h") -> DirectionPr
     if kronos_infer.kronos_enabled():
         ohlcv = _ohlcv_for_kronos(bundle)
         if ohlcv is None:
-            kronos_note = "Kronos 需要更多 K 线，已回退启发式"
-            logger.warning("[HEURISTIC] %s — insufficient bars for Kronos", bundle.symbol)
+            kronos_note = "Kronos 需要足够 5 分钟 K 线，已回退启发式"
+            logger.warning(
+                "[HEURISTIC] %s — insufficient 5m bars for Kronos (no daily substitute)",
+                bundle.symbol,
+            )
         else:
             kr = kronos_infer.infer_direction_probs(
                 ohlcv, horizon_bars=_horizon_bars(horizon)
             )
             if kr.get("status") == "KRONOS":
                 return _from_kronos(
-                    bundle, kr, as_of_iso=as_of_iso, as_of_et=as_of_et
+                    bundle,
+                    kr,
+                    as_of_iso=as_of_iso,
+                    as_of_et=as_of_et,
+                    horizon=horizon,
                 )
             # Timeout / load fail / empty → fall back, never return fake KRONOS.
             err = kr.get("error") or kr.get("detail") or "unavailable"

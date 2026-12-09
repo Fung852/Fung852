@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -10,7 +11,12 @@ import pytest
 
 from daytrade.data.bars import BarsBundle
 from daytrade.forecast import kronos_infer
-from daytrade.forecast.predict_engine import predict_direction
+from daytrade.forecast.kronos_infer import _future_timestamps
+from daytrade.forecast.predict_engine import (
+    _horizon_label,
+    _ohlcv_for_kronos,
+    predict_direction,
+)
 
 
 ET = ZoneInfo("America/New_York")
@@ -30,18 +36,42 @@ def _ohlcv(n: int = 80, start: float = 100.0, step: float = 0.1) -> pd.DataFrame
     )
 
 
+def _daily(n: int = 60, start: float = 90.0, step: float = 0.3) -> pd.DataFrame:
+    idx = pd.date_range("2025-10-01", periods=n, freq="B", tz=ET)
+    close = pd.Series([start + i * step for i in range(n)], index=idx)
+    return pd.DataFrame(
+        {
+            "open": close.shift(1).fillna(close.iloc[0]),
+            "high": close + 0.5,
+            "low": close - 0.5,
+            "close": close,
+            "volume": [2_000_000] * n,
+        }
+    )
+
+
 class _FakePredictor:
-    """Mimics KronosPredictor.predict — returns drifting closes."""
+    """Mimics KronosPredictor.predict — asserts Series `.dt` like real Kronos."""
 
     def __init__(self, drift: float = 0.4):
         self.drift = drift
         self.max_context = 512
         self.calls = 0
+        self.last_y_timestamp = None
+        self.last_x_timestamp = None
 
     def predict(self, df, x_timestamp, y_timestamp, pred_len, **kwargs):
         self.calls += 1
+        self.last_x_timestamp = x_timestamp
+        self.last_y_timestamp = y_timestamp
+        # Real Kronos calc_time_stamps uses .dt — Index would raise AttributeError.
+        assert isinstance(x_timestamp, pd.Series), type(x_timestamp)
+        assert isinstance(y_timestamp, pd.Series), type(y_timestamp)
+        _ = x_timestamp.dt.minute
+        _ = y_timestamp.dt.hour
+        assert len(y_timestamp) == pred_len
+
         spot = float(df["close"].iloc[-1])
-        # Slight per-call jitter so sample percentiles diverge.
         bump = self.drift + 0.05 * (self.calls - 1)
         closes = [spot + bump * (i + 1) / pred_len for i in range(pred_len)]
         idx = list(y_timestamp)
@@ -68,6 +98,15 @@ def _reset_kronos(monkeypatch):
     kronos_infer.reset_kronos_predictor()
 
 
+def test_future_timestamps_are_series_with_dt():
+    last = pd.Timestamp("2026-01-02 15:00", tz=ET)
+    y = _future_timestamps(last, 12)
+    assert isinstance(y, pd.Series)
+    assert hasattr(y, "dt")
+    assert len(y.dt.minute) == 12
+    assert y.iloc[0] > last
+
+
 def test_infer_disabled_returns_no_forecast(monkeypatch):
     monkeypatch.setenv("KRONOS_ENABLED", "false")
     out = kronos_infer.infer_direction_probs(_ohlcv())
@@ -76,11 +115,10 @@ def test_infer_disabled_returns_no_forecast(monkeypatch):
     assert out["usable_as_live_gate"] is False
 
 
-def test_infer_mocked_kronos_success(monkeypatch):
+def test_infer_mocked_kronos_passes_series_timestamps(monkeypatch):
     monkeypatch.setenv("KRONOS_ENABLED", "true")
     monkeypatch.setenv("KRONOS_SAMPLE_COUNT", "3")
     fake = _FakePredictor(drift=0.5)
-
     monkeypatch.setattr(kronos_infer, "get_or_load_predictor", lambda **kw: fake)
 
     out = kronos_infer.infer_direction_probs(_ohlcv(), horizon_bars=12)
@@ -89,15 +127,16 @@ def test_infer_mocked_kronos_success(monkeypatch):
     assert out["p10"] <= out["p50"] <= out["p90"]
     assert out["usable_as_live_gate"] is True
     assert fake.calls == 3
+    assert isinstance(fake.last_y_timestamp, pd.Series)
+    assert isinstance(fake.last_x_timestamp, pd.Series)
 
 
-def test_infer_timeout_is_no_forecast_not_fake(monkeypatch):
+def test_infer_timeout_returns_promptly_not_after_worker(monkeypatch):
+    """Timeout must not block on ThreadPoolExecutor shutdown(wait=True)."""
     monkeypatch.setenv("KRONOS_ENABLED", "true")
-    monkeypatch.setenv("KRONOS_TIMEOUT_SEC", "0.05")
+    monkeypatch.setenv("KRONOS_TIMEOUT_SEC", "0.08")
 
     def _slow(*_a, **_k):
-        import time
-
         time.sleep(2.0)
         return kronos_infer.KronosInferResult(
             status="KRONOS",
@@ -113,10 +152,74 @@ def test_infer_timeout_is_no_forecast_not_fake(monkeypatch):
         )
 
     monkeypatch.setattr(kronos_infer, "_infer_sync", _slow)
+    t0 = time.monotonic()
     out = kronos_infer.infer_direction_probs(_ohlcv())
+    elapsed = time.monotonic() - t0
     assert out["status"] == "NO_FORECAST"
     assert out["error"] == "forecast_timeout"
-    assert out["prob_up"] == 0.0  # never silent fake edge
+    assert out["prob_up"] == 0.0
+    assert elapsed < 0.6, f"timeout blocked too long: {elapsed:.2f}s"
+
+
+def test_ohlcv_for_kronos_rejects_daily_only():
+    short_5m = _ohlcv(20)
+    daily = _daily(60)
+    bundle = BarsBundle(
+        symbol="THIN5",
+        df_1d=daily,
+        df_5m=short_5m,
+        data_source="fixture",
+        as_of=datetime.now(ET),
+        last_price=float(short_5m["close"].iloc[-1]),
+    )
+    assert _ohlcv_for_kronos(bundle) is None
+
+
+def test_short_5m_falls_back_heuristic_never_calls_kronos(monkeypatch):
+    monkeypatch.setenv("KRONOS_ENABLED", "true")
+    fake = _FakePredictor(drift=0.5)
+    monkeypatch.setattr(kronos_infer, "get_or_load_predictor", lambda **kw: fake)
+
+    short_5m = _ohlcv(20, step=0.1)
+    daily = _daily(60)
+    bundle = BarsBundle(
+        symbol="MSFT",
+        df_1d=daily,
+        df_5m=short_5m,
+        data_source="fixture",
+        as_of=datetime.now(ET),
+        last_price=float(short_5m["close"].iloc[-1]),
+    )
+    pred = predict_direction(bundle)
+    assert fake.calls == 0
+    assert pred.ok is True
+    assert pred.status in {"HEURISTIC", "STUB"}
+    assert "5 分钟" in pred.basis or "回退" in pred.basis
+
+
+def test_horizon_label_matches_request(monkeypatch):
+    monkeypatch.setenv("KRONOS_ENABLED", "true")
+    monkeypatch.setenv("KRONOS_SAMPLE_COUNT", "1")
+    fake = _FakePredictor(drift=0.4)
+    monkeypatch.setattr(kronos_infer, "get_or_load_predictor", lambda **kw: fake)
+
+    df = _ohlcv(90, step=0.05)
+    bundle = BarsBundle(
+        symbol="AAPL",
+        df_1d=_daily(55),
+        df_5m=df,
+        data_source="fixture",
+        as_of=datetime.now(ET),
+        last_price=float(df["close"].iloc[-1]),
+    )
+    pred_30 = predict_direction(bundle, horizon="30m")
+    assert pred_30.status == "KRONOS"
+    assert pred_30.horizon == _horizon_label("30m")
+    assert "30 分钟" in pred_30.horizon
+
+    pred_2h = predict_direction(bundle, horizon="2h")
+    assert pred_2h.status == "KRONOS"
+    assert "2 小时" in pred_2h.horizon
 
 
 def test_predict_engine_uses_kronos_badge(monkeypatch):
@@ -128,7 +231,7 @@ def test_predict_engine_uses_kronos_badge(monkeypatch):
     df = _ohlcv(90, step=0.05)
     bundle = BarsBundle(
         symbol="AAPL",
-        df_1d=_ohlcv(60, start=90.0, step=0.3),
+        df_1d=_daily(60),
         df_5m=df,
         data_source="fixture",
         as_of=datetime.now(ET),
@@ -139,6 +242,7 @@ def test_predict_engine_uses_kronos_badge(monkeypatch):
     assert pred.status == "KRONOS"
     assert pred.source_badge == "Kronos"
     assert "非投资建议" in pred.disclaimer
+    assert "1 小时" in pred.horizon
 
 
 def test_predict_engine_timeout_falls_back_heuristic(monkeypatch):
@@ -146,8 +250,6 @@ def test_predict_engine_timeout_falls_back_heuristic(monkeypatch):
     monkeypatch.setenv("KRONOS_TIMEOUT_SEC", "0.05")
 
     def _slow(*_a, **_k):
-        import time
-
         time.sleep(1.5)
         raise AssertionError("should have timed out")
 
@@ -156,13 +258,15 @@ def test_predict_engine_timeout_falls_back_heuristic(monkeypatch):
     df = _ohlcv(90, step=0.12)
     bundle = BarsBundle(
         symbol="MSFT",
-        df_1d=_ohlcv(60, start=80.0, step=0.2),
+        df_1d=_daily(60),
         df_5m=df,
         data_source="fixture",
         as_of=datetime.now(ET),
         last_price=float(df["close"].iloc[-1]),
     )
+    t0 = time.monotonic()
     pred = predict_direction(bundle)
+    assert time.monotonic() - t0 < 0.6
     assert pred.ok is True
     assert pred.status == "HEURISTIC"
     assert pred.source_badge == "启发式"
@@ -185,7 +289,7 @@ def test_predict_api_kronos_mocked(monkeypatch):
     def _fake_bars(symbol, **kwargs):
         return BarsBundle(
             symbol=symbol,
-            df_1d=_ohlcv(55, start=95.0, step=0.25),
+            df_1d=_daily(55),
             df_5m=df,
             data_source="fixture",
             as_of=datetime.now(ET),
@@ -194,12 +298,13 @@ def test_predict_api_kronos_mocked(monkeypatch):
 
     monkeypatch.setattr(app_mod, "fetch_symbol_bars", _fake_bars)
     client = TestClient(app_mod.app)
-    res = client.get("/api/predict?symbol=QQQ")
+    res = client.get("/api/predict?symbol=QQQ&horizon=30m")
     assert res.status_code == 200
     body = res.json()
     assert body["ok"] is True
     assert body["status"] == "KRONOS"
     assert body["source_badge"] == "Kronos"
+    assert "30 分钟" in body["horizon"]
     assert body["prob_up"] + body["prob_down"] + body["prob_neutral"] == pytest.approx(
         1.0, abs=0.02
     )
