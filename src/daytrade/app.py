@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections import deque
+import time as time_mod
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -19,12 +20,14 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
+from daytrade.data.bars import fetch_symbol_bars, normalize_symbol
 from daytrade.execution.alpaca_paper import AlpacaPaperAdapter
 from daytrade.execution.state_machine import DryRunStateMachine
+from daytrade.forecast.heuristic import DISCLAIMER, estimate_direction
 from daytrade.forecast.kronos_stub import get_forecast, stub_gate_allowed, forecast_enabled
 from daytrade.narrative.finbert_filter import filter_headlines
 from daytrade.narrative.news_stream import NEWS_CACHE, run_alpaca_news_stream
@@ -48,7 +51,16 @@ FORECAST_THRESHOLD = float(os.getenv("FORECAST_PROB_THRESHOLD", "0.65"))
 
 SIGNAL_LOG: deque[dict] = deque(maxlen=50)
 US_LATEST_SCAN: dict[str, dict] = {}
-DASHBOARD_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+DASHBOARD_PATH = STATIC_DIR / "dashboard.html"
+PREDICT_PATH = STATIC_DIR / "predict.html"
+PREDICT_RATE_LIMIT = int(os.getenv("PREDICT_RATE_LIMIT_PER_MIN", "30"))
+# Comma-separated proxy IPs allowed to set X-Forwarded-For. Empty = never trust XFF.
+_TRUST_PROXY_IPS = {
+    ip.strip() for ip in os.getenv("TRUST_PROXY_IPS", "").split(",") if ip.strip()
+}
+_PREDICT_HITS_MAX_KEYS = int(os.getenv("PREDICT_HITS_MAX_KEYS", "4096"))
+_predict_hits: dict[str, deque[float]] = {}
 
 try:
     RISK_PROFILE = load_risk_profile(RISK_PROFILE_NAME)
@@ -505,11 +517,123 @@ def analyze_hk_symbol(symbol: str) -> dict:
     }
 
 
+def _client_ip(request: Request) -> str:
+    """Rate-limit identity: socket peer by default.
+
+    Forwarding headers are ignored unless the direct peer is listed in
+    TRUST_PROXY_IPS. When trusted, use only the *rightmost*
+    X-Forwarded-For entry (proxy-appended client). Do **not** trust
+    X-Real-IP: many reverse proxies forward a client-supplied value
+    unchanged, which would let attackers mint new rate-limit buckets.
+    Leftmost XFF is likewise attacker-controlled.
+    """
+    peer = request.client.host if request.client else None
+    if peer and _TRUST_PROXY_IPS and peer in _TRUST_PROXY_IPS:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+        # No usable XFF from the trusted hop → fall back to the peer itself.
+        # Intentionally ignore X-Real-IP (often client-controlled).
+    return peer or "unknown"
+
+
+def _prune_predict_hits(now: float) -> None:
+    """Drop expired windows; hard-cap key count to bound memory."""
+    stale = [ip for ip, window in _predict_hits.items() if not window or now - window[-1] > 60.0]
+    for ip in stale:
+        _predict_hits.pop(ip, None)
+    overflow = len(_predict_hits) - _PREDICT_HITS_MAX_KEYS
+    if overflow <= 0:
+        return
+    # Evict oldest-activity keys first.
+    by_age = sorted(
+        _predict_hits.items(),
+        key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+    )
+    for ip, _ in by_age[:overflow]:
+        _predict_hits.pop(ip, None)
+
+
+def _predict_rate_ok(ip: str) -> bool:
+    """Soft per-IP limit for /api/predict (default 30/min)."""
+    now = time_mod.monotonic()
+    _prune_predict_hits(now)
+    window = _predict_hits.setdefault(ip, deque())
+    while window and now - window[0] > 60.0:
+        window.popleft()
+    if len(window) >= PREDICT_RATE_LIMIT:
+        return False
+    window.append(now)
+    return True
+
+
 @app.get("/", response_class=HTMLResponse)
+def serve_predict_home():
+    """Product surface: any-ticker direction predict (mobile-friendly)."""
+    if PREDICT_PATH.exists():
+        return HTMLResponse(PREDICT_PATH.read_text(encoding="utf-8"))
+    return HTMLResponse("<h3>predict.html not found. Visit <a href='/docs'>/docs</a></h3>")
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
 def serve_dashboard():
+    """Legacy 0DTE paper dashboard (optional backend UI)."""
     if DASHBOARD_PATH.exists():
         return HTMLResponse(DASHBOARD_PATH.read_text(encoding="utf-8"))
     return HTMLResponse("<h3>dashboard.html not found. Visit <a href='/docs'>/docs</a></h3>")
+
+
+@app.get("/api/predict")
+async def api_predict(request: Request, symbol: str = "", horizon: str = "1h"):
+    """Any US ticker → heuristic/stub direction probs + p10/50/90.
+
+    Honest badges: HEURISTIC / STUB / NO_FORECAST. No fake high confidence.
+    """
+    _ = horizon  # reserved for Phase B horizons; MVP fixed ~1h label
+    if not _predict_rate_ok(_client_ip(request)):
+        return JSONResponse(
+            {
+                "ok": False,
+                "symbol": (symbol or "").strip().upper(),
+                "error": "请求过于频繁，请稍后再试",
+                "error_code": "RATE_LIMIT",
+                "status": "NO_FORECAST",
+                "disclaimer": DISCLAIMER,
+            },
+            status_code=429,
+        )
+
+    sym = normalize_symbol(symbol)
+    if not sym:
+        return JSONResponse(
+            {
+                "ok": False,
+                "symbol": (symbol or "").strip().upper(),
+                "error": "无效的股票代码",
+                "error_code": "INVALID_SYMBOL",
+                "status": "NO_FORECAST",
+                "source_badge": "无预测",
+                "disclaimer": DISCLAIMER,
+            },
+            status_code=400,
+        )
+
+    bundle = await asyncio.to_thread(
+        fetch_symbol_bars, sym, api_key=ALPACA_KEY, api_secret=ALPACA_SECRET
+    )
+    prediction = estimate_direction(bundle)
+    payload = prediction.as_dict()
+    if prediction.ok:
+        status = 200
+    elif prediction.error_code == "PROVIDER_ERROR":
+        status = 502
+    elif prediction.error_code in {"NO_DATA", "INVALID_SYMBOL"}:
+        status = 404 if prediction.error_code == "NO_DATA" else 400
+    else:
+        status = 502
+    return JSONResponse(payload, status_code=status)
 
 
 @app.get("/health")
@@ -518,12 +642,14 @@ def health_check():
     return {
         "status": "online",
         "mode": "paper_dry_run",
+        "product": "stock_direction_web",
         "scanner": "internal_alpaca_5m",
         "allow_stub_forecast_gate": stub_gate_allowed(),
         "forecast_enabled": forecast_enabled(),
         "cached_news_count": len(NEWS_CACHE.headlines),
         "twil8b_tail_risk": v.tail_risk,
         "paper_adapter": PAPER_ADAPTER.health(),
+        "predict_rate_limit_per_min": PREDICT_RATE_LIMIT,
     }
 
 
