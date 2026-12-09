@@ -55,7 +55,12 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 DASHBOARD_PATH = STATIC_DIR / "dashboard.html"
 PREDICT_PATH = STATIC_DIR / "predict.html"
 PREDICT_RATE_LIMIT = int(os.getenv("PREDICT_RATE_LIMIT_PER_MIN", "30"))
-_predict_hits: dict[str, deque[float]] = defaultdict(deque)
+# Comma-separated proxy IPs allowed to set X-Forwarded-For. Empty = never trust XFF.
+_TRUST_PROXY_IPS = {
+    ip.strip() for ip in os.getenv("TRUST_PROXY_IPS", "").split(",") if ip.strip()
+}
+_PREDICT_HITS_MAX_KEYS = int(os.getenv("PREDICT_HITS_MAX_KEYS", "4096"))
+_predict_hits: dict[str, deque[float]] = {}
 
 try:
     RISK_PROFILE = load_risk_profile(RISK_PROFILE_NAME)
@@ -513,18 +518,47 @@ def analyze_hk_symbol(symbol: str) -> dict:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip() or "unknown"
-    if request.client:
-        return request.client.host or "unknown"
-    return "unknown"
+    """Rate-limit identity: socket peer by default.
+
+    X-Forwarded-For / X-Real-IP are ignored unless the direct peer is listed in
+    TRUST_PROXY_IPS (comma-separated). Untrusted clients cannot rotate those
+    headers to bypass PREDICT_RATE_LIMIT_PER_MIN.
+    """
+    peer = request.client.host if request.client else None
+    if peer and _TRUST_PROXY_IPS and peer in _TRUST_PROXY_IPS:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            first = forwarded.split(",")[0].strip()
+            if first:
+                return first
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip
+    return peer or "unknown"
+
+
+def _prune_predict_hits(now: float) -> None:
+    """Drop expired windows; hard-cap key count to bound memory."""
+    stale = [ip for ip, window in _predict_hits.items() if not window or now - window[-1] > 60.0]
+    for ip in stale:
+        _predict_hits.pop(ip, None)
+    overflow = len(_predict_hits) - _PREDICT_HITS_MAX_KEYS
+    if overflow <= 0:
+        return
+    # Evict oldest-activity keys first.
+    by_age = sorted(
+        _predict_hits.items(),
+        key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+    )
+    for ip, _ in by_age[:overflow]:
+        _predict_hits.pop(ip, None)
 
 
 def _predict_rate_ok(ip: str) -> bool:
     """Soft per-IP limit for /api/predict (default 30/min)."""
     now = time_mod.monotonic()
-    window = _predict_hits[ip]
+    _prune_predict_hits(now)
+    window = _predict_hits.setdefault(ip, deque())
     while window and now - window[0] > 60.0:
         window.popleft()
     if len(window) >= PREDICT_RATE_LIMIT:

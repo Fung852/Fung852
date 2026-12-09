@@ -66,6 +66,8 @@ PYTHONPATH=src pytest -q
 | `WEBHOOK_HOST` | `127.0.0.1` | 僅本機 |
 | `RISK_PROFILE` | `small_account` | 風控 YAML |
 | `PREDICT_RATE_LIMIT_PER_MIN` | `30` | `/api/predict` 每 IP 軟限流 |
+| `TRUST_PROXY_IPS` | 空 | 僅列表內直連 peer 可信任 `X-Forwarded-For`；空則只用 socket peer |
+| `PREDICT_HITS_MAX_KEYS` | `4096` | 限流桶硬上限（TTL 過期 + 淘汰） |
 | `BARS_CACHE_TTL_SEC` | `90` | bars 進程內緩存 TTL |
 | `ALPACA_API_KEY` / `ALPACA_API_SECRET` | 空 | 有則優先 Alpaca；否則 yfinance |
 

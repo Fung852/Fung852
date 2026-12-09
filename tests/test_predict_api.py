@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -169,3 +170,42 @@ def test_home_serves_predict_shell(client):
 def test_dashboard_still_available(client):
     res = client.get("/dashboard")
     assert res.status_code == 200
+
+
+def test_spoofed_xff_does_not_bypass_rate_limit(client, monkeypatch):
+    """Untrusted peers cannot mint new buckets via X-Forwarded-For."""
+    import daytrade.app as app_mod
+
+    monkeypatch.setattr(app_mod, "PREDICT_RATE_LIMIT", 3)
+    monkeypatch.setattr(app_mod, "_TRUST_PROXY_IPS", set())
+    monkeypatch.setattr(app_mod, "_PREDICT_HITS_MAX_KEYS", 4096)
+    app_mod._predict_hits.clear()
+
+    statuses = []
+    for i in range(5):
+        res = client.get(
+            "/api/predict",
+            params={"symbol": "AAPL"},
+            headers={"X-Forwarded-For": f"203.0.113.{i}", "X-Real-IP": f"198.51.100.{i}"},
+        )
+        statuses.append(res.status_code)
+
+    assert statuses[:3] == [200, 200, 200]
+    assert statuses[3:] == [429, 429]
+    # All hits attributed to the socket peer (testclient), not spoofed headers.
+    assert list(app_mod._predict_hits.keys()) == ["testclient"]
+    assert len(app_mod._predict_hits["testclient"]) == 3
+
+
+def test_predict_hits_hard_cap_evicts(monkeypatch):
+    import daytrade.app as app_mod
+
+    monkeypatch.setattr(app_mod, "_PREDICT_HITS_MAX_KEYS", 2)
+    app_mod._predict_hits.clear()
+    now = 1_000_000.0
+    app_mod._predict_hits["a"] = deque([now - 10])
+    app_mod._predict_hits["b"] = deque([now - 5])
+    app_mod._predict_hits["c"] = deque([now - 1])
+    app_mod._prune_predict_hits(now)
+    assert len(app_mod._predict_hits) == 2
+    assert "a" not in app_mod._predict_hits  # oldest activity evicted
