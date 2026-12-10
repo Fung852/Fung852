@@ -68,7 +68,7 @@ class DirectionPrediction:
     p10: float
     p50: float
     p90: float
-    status: str  # HEURISTIC | STUB | NO_FORECAST
+    status: str  # KRONOS | HEURISTIC | STUB | NO_FORECAST
     source_badge: str
     data_source: str
     basis: str

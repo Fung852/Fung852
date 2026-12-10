@@ -1,16 +1,16 @@
-# Fung852 + 北星股价方向 Web（MVP）+ Daytrade Phase 0
+# Fung852 + 北星股价方向 Web（MVP + Kronos）+ Daytrade Phase 0
 
 本倉庫保留原有學校作業檔案，並在 **`src/daytrade/`** 提供：
 
-1. **產品面（MVP）**：任意美股代碼 → 短期方向概率 / 價格區間（啟發式或 STUB，誠實徽章）
+1. **產品面**：任意美股代碼 → 短期方向概率 / 價格區間（**Kronos** 可選；否則啟發式 / STUB，誠實徽章）
 2. **可選後端**：0DTE 紙盤骨架（掃描、風控、dry-run 狀態機）— 不擋預測產品首發
 
 ## 重要聲明（請先讀）
 
 - **估計值，非投資建議**；可能錯誤。主信息是概率 + 區間，不是喊單。
-- Stub / 啟發式會**標明來源**（`STUB` / `启发式`），不會假裝已是真 Kronos。
+- 來源徽章必顯：`Kronos` / `启发式` / `STUB` / `无预测`——超時或模型不可用會 **fail-soft 回退啟發式**，**不會**靜默偽造 Kronos 概率。
 - **Paper / dry-run only**：執行層是狀態機日誌，**不下真實訂單**。
-- Phase 0 / MVP **未實作**真實 Kronos GPU、QuantLib、FinRL、TradingAgents。
+- **未做**：交易 UI、QuantLib 定倉、FinRL、TradingAgents。
 
 ## 目錄
 
@@ -57,12 +57,41 @@ pip install -r requirements.txt
 PYTHONPATH=src pytest -q
 ```
 
+## 啟用真實 Kronos（Phase B）
+
+預設 **`KRONOS_ENABLED=false`**：`/api/predict` 走啟發式（CI / 無 GPU 友善）。要接 [shiyu-coder/Kronos](https://github.com/shiyu-coder/Kronos)：
+
+```bash
+git clone https://github.com/shiyu-coder/Kronos.git /path/to/Kronos
+pip install torch einops huggingface_hub safetensors tqdm
+# CPU 建議 mini；有 GPU 可改 NeoQuasar/Kronos-small
+export KRONOS_ENABLED=true
+export KRONOS_REPO_PATH=/path/to/Kronos
+export KRONOS_MODEL=NeoQuasar/Kronos-mini
+export KRONOS_DEVICE=cpu          # 或 auto / cuda:0
+export KRONOS_TIMEOUT_SEC=8       # 超時 → 啟發式 + 徽章仍為「启发式」
+export KRONOS_MAX_CONCURRENT=1    # 同時推理上限；繁忙則啟發式
+```
+
+首次運行會從 Hugging Face 拉權重。`/health` 可看 `kronos_enabled` / `kronos_available`。
+
+推理超時後 HTTP 已返回啟發式結果，後台 `threading.Thread(daemon=True)` 可能仍短暫跑完當前 forward；**進程退出 / 重啟不會等待它**（`atexit` + FastAPI lifespan `shutdown_kronos_runtime(wait=False)`）。硬殺掉進程時未完成的 overrun 任務會被放棄。不依賴 ThreadPoolExecutor 私有 API。
+
 ## 安全 / 行為相關環境變數
 
 | 變數 | 預設 | 含義 |
 |------|------|------|
 | `ALLOW_STUB_FORECAST_GATE` | `false` | 禁止 stub 概率當 0DTE live 門 |
 | `FORECAST_ENABLED` | `true` | `false` 時 0DTE 標記 `NO_FORECAST` |
+| `KRONOS_ENABLED` | `false` | 開啟後 `/api/predict` 優先真 Kronos |
+| `KRONOS_REPO_PATH` | 空 | 本地 Kronos 倉庫根目錄（提供 `model` 包） |
+| `KRONOS_MODEL` | `NeoQuasar/Kronos-mini` | HF 模型 id（CPU 用 mini） |
+| `KRONOS_TOKENIZER` | （依模型） | 可覆寫；mini→Tokenizer-2k |
+| `KRONOS_DEVICE` | `auto` | `cpu` / `cuda:0` / `mps` |
+| `KRONOS_TIMEOUT_SEC` | `8` | 推理超時秒數 → fail-soft 啟發式 |
+| `KRONOS_MAX_CONCURRENT` | `1` | 同時 Kronos 任務上限（1–2）；滿則 `model_busy` → 啟發式 |
+| `KRONOS_LOOKBACK` | `256` | 輸入 K 線根數 |
+| `KRONOS_SAMPLE_COUNT` | `3` | 採樣次數（分位 / 方向概率） |
 | `WEBHOOK_HOST` | `127.0.0.1` | 僅本機 |
 | `RISK_PROFILE` | `small_account` | 風控 YAML |
 | `PREDICT_RATE_LIMIT_PER_MIN` | `30` | `/api/predict` 每 IP 軟限流 |

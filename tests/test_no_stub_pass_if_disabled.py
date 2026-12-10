@@ -74,6 +74,11 @@ def test_process_signal_blocks_stub(monkeypatch):
     assert result["forecast"]["status"] == "STUB"
 
 
-def test_kronos_infer_not_implemented():
-    with pytest.raises(NotImplementedError):
-        kronos_infer.infer_direction_probs(None)
+def test_kronos_infer_disabled_is_no_forecast_not_stub(monkeypatch):
+    """Phase B: disabled Kronos returns explicit NO_FORECAST (never fake probs)."""
+    monkeypatch.setenv("KRONOS_ENABLED", "false")
+    out = kronos_infer.infer_direction_probs(None)
+    assert out["status"] == "NO_FORECAST"
+    assert out["prob_up"] == 0.0
+    assert out["prob_down"] == 0.0
+    assert out["usable_as_live_gate"] is False
